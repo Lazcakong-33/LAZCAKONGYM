@@ -1,0 +1,25 @@
+{
+  "blob": "89e2fa10a0ff068cec7c922543f8146234e5a258",
+  "compiledBuildId": "7.0.17-ota-41cac8ffa2df973f1306bbbc9dfe14c29f15117b",
+  "manifest": {
+    "version": "7.0.17",
+    "buildId": "7.0.17-ota-7e0e97fd",
+    "channel": "staging",
+    "url": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.17/lazcakongym-ota-7.0.17.zip",
+    "checksum": "7e0e97fd6a810d3504639cc843f872d84d0c2636a2c460e09b9e0912d7f329f3",
+    "contentsPolicy": "web_assets_only",
+    "changedScopes": [
+      "ui",
+      "library",
+      "react_ts",
+      "assets"
+    ],
+    "requiresApkUpdate": false,
+    "apkDownloadUrl": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/latest/download/app-release.apk",
+    "urgency": "optional",
+    "minNativeVersionCode": 70000,
+    "capacitorMajor": 8,
+    "releaseNotes": "Centro de actualizaciones de AI Studio, instalación desde la app y ajustes de teclado y márgenes.",
+    "publishedAt": "2026-11-30T21:01:55.457Z"
+  }
+}
