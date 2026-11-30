@@ -174,7 +174,8 @@ jobs:
             if git cat-file -e "aistudio/${SOURCE_BRANCH}:${relpath}" 2>/dev/null; then
               git checkout "aistudio/${SOURCE_BRANCH}" -- "$relpath"
             else
-              git rm --ignore-unmatch -- "$relpath"
+              echo "::error::El origen no contiene una ruta web de la rama de distribución. Integra los cambios antes de publicar."
+              exit 1
             fi
           done < /tmp/web-ota-paths.txt
 
@@ -218,7 +219,7 @@ jobs:
 
       - name: Install Dependencies
         if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
-        run: npm install --no-audit --no-fund
+        run: npx --yes bun@1.4.5 install --frozen-lockfile
 
       - name: Run TypeScript Lint & Full Regression Test Suites
         if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
@@ -266,6 +267,7 @@ jobs:
           OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
           OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
           WEB_CSV: ${{ steps.apply_web.outputs.web_csv }}
+          RELEASE_NOTES: ${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}
         run: |
           set -euo pipefail
           if grep -Eq "version: ['\"]7\\.0\\.[0-9]+['\"]|buildId: ['\"]7\\.0\\.[0-9]+-ota-release['\"]" vite.config.ts; then
@@ -280,7 +282,7 @@ jobs:
             --min-native 70000 \
             --changed-files "${WEB_CSV}" \
             --bundle-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.semver.outputs.ota_tag }}" \
-            --notes "${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}"
+            --notes "$RELEASE_NOTES"
           ZIP_FILE="dist-ota/lazcakongym-ota-${{ steps.semver.outputs.ota_version }}.zip"
           unzip -tq "$ZIP_FILE"
           ZIP_SHA=$(sha256sum "$ZIP_FILE" | awk '{print $1}')
