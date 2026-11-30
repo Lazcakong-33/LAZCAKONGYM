@@ -57,11 +57,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${AISTUDIO_SOURCE_PAT:-}" ]; then
-            echo "::error::Falta el secreto AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO). Agrégalo en Settings -> Secrets -> Actions."
+            echo "::error::Falta el secreto AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC). Agrégalo en Settings -> Secrets -> Actions."
             exit 1
           fi
           git remote remove aistudio 2>/dev/null || true
-          git remote add aistudio "https://github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO.git"
+          git remote add aistudio "https://github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
           git -c http.https://github.com/.extraheader= -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$AISTUDIO_SOURCE_PAT" | base64 -w0)" fetch aistudio "$SOURCE_BRANCH" --depth=50
           SOURCE_SHA=$(git rev-parse "aistudio/${SOURCE_BRANCH}")
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
@@ -98,7 +98,7 @@ jobs:
           MARKER_COMMIT=$(git show "origin/${BASE_BRANCH}:docs/aistudio-bridge-state.json" 2>/dev/null \
             | node -e 'try{const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.lastIntegratedWebCommit||d.sourceCommit||"")}catch{console.log("")}')
 
-          if { [ "${ALREADY_RELEASED:-0}" -gt 0 ] || [ "$MARKER_COMMIT" = "$SOURCE_SHA" ]; } && [ "$EVENT_NAME" = "schedule" ]; then
+          if { [ "${ALREADY_RELEASED:-0}" -gt 0 ] || [ "$MARKER_COMMIT" = "$SOURCE_SHA" ]; } ; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "El commit ${SOURCE_SHA:0:7} ya fue validado y publicado en staging. Evitando ejecución duplicada."
           else
@@ -117,7 +117,7 @@ jobs:
           git checkout -B "integration/aistudio-ota-work" "origin/${BASE_BRANCH}"
 
           # Extract raw diff against AI Studio source branch
-          git diff --name-only HEAD "aistudio/${SOURCE_BRANCH}" > /tmp/aistudio-changed-files.txt || true
+          git diff --no-renames --name-only HEAD "aistudio/${SOURCE_BRANCH}" > /tmp/aistudio-changed-files.txt || true
           echo "=== Archivos detectados con diferencias vs ${BASE_BRANCH} ==="
           echo 'Diff collected; paths remain local.'
 
@@ -209,7 +209,7 @@ jobs:
               gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName'
             } | sort -u | paste -sd ',' -
           )
-          NEXT_JSON=$(node /tmp/sync-tools/aistudio-sync-classifier.mjs --next-version-from-tags "${EXISTING_TAGS}" --floor-patch 13 --json)
+          NEXT_JSON=$(node /tmp/sync-tools/aistudio-sync-classifier.mjs --next-version-from-tags "${EXISTING_TAGS}" --floor-patch 14 --json)
           OTA_VERSION=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')
           OTA_TAG=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).stagingTag)')
           echo "ota_version=${OTA_VERSION}" >> "$GITHUB_OUTPUT"
@@ -260,6 +260,7 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.LAZCAKONG_API_BASE_URL || 'https://lazcakongym.ai.studio' }}
           VITE_GOOGLE_WEB_CLIENT_ID: ${{ vars.LAZCAKONG_GOOGLE_WEB_CLIENT_ID || '13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com' }}
           VITE_APP_VERSION: ${{ steps.semver.outputs.ota_version }}
+          VITE_APP_BUILD_ID: ${{ steps.semver.outputs.ota_version }}-ota-${{ steps.fetch_source.outputs.source_short }}
           VITE_OTA_CHANNEL: staging
           VITE_OTA_PRODUCTION_ENABLED: 'false'
           OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
@@ -275,6 +276,7 @@ jobs:
           node /tmp/sync-tools/package-ota-bundle.mjs \
             --channel staging \
             --version "${{ steps.semver.outputs.ota_version }}" \
+            --build-id "${VITE_APP_BUILD_ID}" \
             --min-native 70000 \
             --changed-files "${WEB_CSV}" \
             --bundle-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.semver.outputs.ota_tag }}" \
@@ -372,7 +374,7 @@ jobs:
             try { prev = JSON.parse(fs.readFileSync("docs/aistudio-bridge-state.json", "utf8")); } catch {}
             const next = {
               schemaVersion: 2,
-              sourceRepository: "Lazcakong-33/LAZCAKONGYM-AISTUDIO",
+              sourceRepository: "Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC",
               distributionRepository: "Lazcakong-33/LAZCAKONGYM",
               sourceCommit: process.env.SOURCE_SHA,
               lastIntegratedWebCommit: process.env.SOURCE_SHA,
