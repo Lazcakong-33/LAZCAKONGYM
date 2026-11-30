@@ -502,7 +502,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
 
       {/* Toast Notice: Quick Code Created & Copied to Clipboard */}
       {quickToastMsg && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] p-4 rounded-2xl bg-emerald-500 text-slate-950 font-black text-xs sm:text-sm text-center shadow-2xl border-2 border-emerald-300 animate-in slide-in-from-top-4 duration-300 flex items-center justify-between gap-2">
+        <div className="fixed top-[calc(1rem+var(--app-safe-top,0px))] left-1/2 -translate-x-1/2 z-50 max-w-md w-[92%] p-4 rounded-2xl bg-emerald-500 text-slate-950 font-black text-xs sm:text-sm text-center shadow-2xl border-2 border-emerald-300 animate-in slide-in-from-top-4 duration-300 flex items-center justify-between gap-2">
           <span>{quickToastMsg}</span>
           <button
             onClick={() => setQuickToastMsg(null)}

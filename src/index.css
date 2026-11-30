@@ -28,6 +28,8 @@
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
+  --app-safe-top: env(safe-area-inset-top, 0px);
+  --app-safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 html,
@@ -109,17 +111,24 @@ body {
   transform: scale(0.97);
 }
 
-/* Edge-to-edge transparent tap highlights and touch-callout suppression */
+/* Edge-to-edge transparent tap highlights */
 * {
   -webkit-tap-highlight-color: transparent;
 }
 
-@supports (padding-top: env(safe-area-inset-top)) {
-  body {
-    padding-top: env(safe-area-inset-top);
-    padding-left: env(safe-area-inset-left);
-    padding-right: env(safe-area-inset-right);
-  }
+/* Guarantee native mobile keyboard selection, cursor movement, copy/cut/paste, and Backspace on all text fields */
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+body {
+  padding-top: var(--app-safe-top, env(safe-area-inset-top, 0px));
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 /* Smooth transition for Mapa Muscular anatomical view switch */

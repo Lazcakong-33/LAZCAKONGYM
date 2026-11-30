@@ -620,7 +620,7 @@ export const ImageRoutineImporterModal: React.FC<ImageRoutineImporterModalProps>
 
   return (
     <div
-      className="fixed inset-0 z-[1200] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/85 backdrop-blur-md"
+      className="fixed inset-0 z-[1200] flex items-end sm:items-center justify-center pt-[var(--app-safe-top,0px)] px-0 pb-0 sm:p-4 bg-black/85 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-labelledby="unified-importer-title"
