@@ -1,12 +1,12 @@
 {
-  "blob": "89e2fa10a0ff068cec7c922543f8146234e5a258",
-  "compiledBuildId": "7.0.17-ota-41cac8ffa2df973f1306bbbc9dfe14c29f15117b",
+  "blob": "ae16183cafbc64da9bd8a9a66b187ba43c70d01c",
+  "compiledBuildId": "7.0.18-ota-5ad24e4255623c6ad28b079f8be964027107090f",
   "manifest": {
-    "version": "7.0.17",
-    "buildId": "7.0.17-ota-7e0e97fd",
+    "version": "7.0.18",
+    "buildId": "7.0.18-ota-2706793b",
     "channel": "staging",
-    "url": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.17/lazcakongym-ota-7.0.17.zip",
-    "checksum": "7e0e97fd6a810d3504639cc843f872d84d0c2636a2c460e09b9e0912d7f329f3",
+    "url": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.18/lazcakongym-ota-7.0.18.zip",
+    "checksum": "2706793bfc4fea8ba665b21b5870a1c1eec2c10dd227c7d4a20a7b27e05a74aa",
     "contentsPolicy": "web_assets_only",
     "changedScopes": [
       "ui",
@@ -19,7 +19,7 @@
     "urgency": "optional",
     "minNativeVersionCode": 70000,
     "capacitorMajor": 8,
-    "releaseNotes": "Centro de actualizaciones de AI Studio, instalación desde la app y ajustes de teclado y márgenes.",
-    "publishedAt": "2026-11-30T21:01:55.457Z"
+    "releaseNotes": "Acepta o deshaz la descarga del Coach en Inicio. Las sesiones de rutina ajustan las series y el peso durante las fechas aceptadas.",
+    "publishedAt": "2026-11-30T21:22:17.727Z"
   }
 }
