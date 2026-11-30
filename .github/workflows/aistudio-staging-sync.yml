@@ -1,0 +1,420 @@
+name: 'AI Studio -> Staging OTA Sync (LazcaKong Gym)'
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: 'Rama origen en repositorio privado LAZCAKONGYM-AISTUDIO'
+        required: false
+        default: 'main'
+        type: string
+      release_notes:
+        description: 'Notas breves visibles en el Centro de Actualizaciones'
+        required: false
+        default: 'Sincronización automática verificada desde AI Studio hacia staging (web OTA compatible con APK 7.0.0).'
+        type: string
+      dry_run:
+        description: 'Solo clasificar cambios, escanear secretos y ejecutar pruebas sin publicar release'
+        required: false
+        default: false
+        type: boolean
+  repository_dispatch:
+    types: [aistudio-commit-pushed, sync-aistudio-ota]
+  schedule:
+    # Detección automática periódica de nuevos commits en AI Studio sin tocar main ni producción
+    - cron: '*/30 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lazcakong-aistudio-staging-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-and-publish-staging-ota:
+    name: Separate Web OTA, Validate & Publish Staging Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Public Distribution Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch Private AI Studio Source Repo (Read-Only)
+        id: fetch_source
+        shell: bash
+        env:
+          AISTUDIO_SOURCE_PAT: ${{ secrets.AISTUDIO_SOURCE_PAT }}
+          SOURCE_BRANCH: ${{ inputs.source_branch || github.event.client_payload.source_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AISTUDIO_SOURCE_PAT:-}" ]; then
+            echo "::error::Falta el secreto AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO). Agrégalo en Settings -> Secrets -> Actions."
+            exit 1
+          fi
+          git remote remove aistudio 2>/dev/null || true
+          git remote add aistudio "https://github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO.git"
+          git -c http.https://github.com/.extraheader= -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$AISTUDIO_SOURCE_PAT" | base64 -w0)" fetch aistudio "$SOURCE_BRANCH" --depth=50
+          SOURCE_SHA=$(git rev-parse "aistudio/${SOURCE_BRANCH}")
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "source_short=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "Último commit en LAZCAKONGYM-AISTUDIO (${SOURCE_BRANCH}): ${SOURCE_SHA}"
+
+      - name: Resolve Latest Validated Integration Base Branch & Check Bridge Marker
+        id: resolve_base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.fetch_source.outputs.source_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          git fetch origin --prune --tags
+          BASE_BRANCH=""
+          for candidate in "integration/aistudio-ota-latest" "integration/biblioteca-pecho-triceps-01" "integration/aistudio-7.0.6-rutinas" "fix/coach-7.0.1" "main"; do
+            if git rev-parse --verify "origin/${candidate}" >/dev/null 2>&1; then
+              BASE_BRANCH="$candidate"
+              break
+            fi
+          done
+          if [ -z "$BASE_BRANCH" ]; then
+            BASE_BRANCH="main"
+          fi
+          echo "base_branch=${BASE_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "Rama base validada seleccionada: ${BASE_BRANCH}"
+
+          # Check if this exact AI Studio commit was already validated & published in staging
+          ALREADY_RELEASED=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 60 --json tagName,name \
+            --jq "[.[] | select(.tagName | startswith(\"ota-staging-v\")) | select(.name | contains(\"${SOURCE_SHA:0:7}\"))] | length")
+
+          MARKER_COMMIT=$(git show "origin/${BASE_BRANCH}:docs/aistudio-bridge-state.json" 2>/dev/null \
+            | node -e 'try{const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.lastIntegratedWebCommit||d.sourceCommit||"")}catch{console.log("")}')
+
+          if { [ "${ALREADY_RELEASED:-0}" -gt 0 ] || [ "$MARKER_COMMIT" = "$SOURCE_SHA" ]; } && [ "$EVENT_NAME" = "schedule" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "El commit ${SOURCE_SHA:0:7} ya fue validado y publicado en staging. Evitando ejecución duplicada."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Classify Pending Changes & Separate Web OTA from Native/Server/Firebase
+        if: ${{ steps.resolve_base.outputs.skip == 'false' }}
+        id: classify
+        shell: bash
+        env:
+          BASE_BRANCH: ${{ steps.resolve_base.outputs.base_branch }}
+          SOURCE_BRANCH: ${{ inputs.source_branch || github.event.client_payload.source_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          git checkout -B "integration/aistudio-ota-work" "origin/${BASE_BRANCH}"
+
+          # Extract raw diff against AI Studio source branch
+          git diff --name-only HEAD "aistudio/${SOURCE_BRANCH}" > /tmp/aistudio-changed-files.txt || true
+          echo "=== Archivos detectados con diferencias vs ${BASE_BRANCH} ==="
+          echo 'Diff collected; paths remain local.'
+
+          # Always use the classifier from AI Studio source if newer, otherwise from target branch
+          if git cat-file -e "aistudio/${SOURCE_BRANCH}:scripts/aistudio-sync-classifier.mjs" 2>/dev/null; then
+            mkdir -p /tmp/sync-tools
+            git show "aistudio/${SOURCE_BRANCH}:scripts/aistudio-sync-classifier.mjs" > /tmp/sync-tools/aistudio-sync-classifier.mjs
+            CLASSIFIER="/tmp/sync-tools/aistudio-sync-classifier.mjs"
+          else
+            CLASSIFIER="scripts/aistudio-sync-classifier.mjs"
+          fi
+
+          node "$CLASSIFIER" \
+            --files-from /tmp/aistudio-changed-files.txt \
+            --web-paths-out /tmp/web-ota-paths.txt \
+            --json > /tmp/classification-report.json
+
+          node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync("/tmp/classification-report.json","utf8")).counts))'
+
+          CAN_SHIP_WEB=$(node -e 'const r=JSON.parse(require("fs").readFileSync("/tmp/classification-report.json","utf8")); console.log(r.canShipWebOta ? "true" : "false")')
+          HAS_NATIVE=$(node -e 'const r=JSON.parse(require("fs").readFileSync("/tmp/classification-report.json","utf8")); console.log(r.hasPendingNative ? "true" : "false")')
+          WEB_COUNT=$(node -e 'const r=JSON.parse(require("fs").readFileSync("/tmp/classification-report.json","utf8")); console.log(r.counts.web_ota)')
+          NATIVE_COUNT=$(node -e 'const r=JSON.parse(require("fs").readFileSync("/tmp/classification-report.json","utf8")); console.log(r.counts.android_native)')
+
+          echo "can_ship_web=${CAN_SHIP_WEB}" >> "$GITHUB_OUTPUT"
+          echo "has_native=${HAS_NATIVE}" >> "$GITHUB_OUTPUT"
+          echo "web_count=${WEB_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "native_count=${NATIVE_COUNT}" >> "$GITHUB_OUTPUT"
+
+          if [ "$HAS_NATIVE" = "true" ]; then
+            echo "::notice::Se separaron ${NATIVE_COUNT} archivo(s) nativos de Android fuera del paquete OTA. No bloquean la distribución web OTA; si se requieren en APK deben compilarse con android-apk.yml."
+          fi
+
+          if [ "$CAN_SHIP_WEB" != "true" ]; then
+            echo "::notice::No hay cambios web compatibles con OTA pendientes para empaquetar en este commit."
+          fi
+
+      - name: Security & Secret Scan on Candidate Web OTA Files BEFORE Applying
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
+        id: apply_web
+        shell: bash
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch || github.event.client_payload.source_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          # Apply ONLY classified web_ota paths (preserving android/, ios/, capacitor.config.*, package.json, firestore.rules, and prior GitHub fixes)
+          while IFS= read -r relpath; do
+            [ -z "$relpath" ] && continue
+            case "$relpath" in
+              src/server/*|src/*firebase*|src/*/*firebase*) continue ;;
+              src/*|public/*|index.html|vite.config.ts) ;;
+              *) continue ;;
+            esac
+            if git cat-file -e "aistudio/${SOURCE_BRANCH}:${relpath}" 2>/dev/null; then
+              git checkout "aistudio/${SOURCE_BRANCH}" -- "$relpath"
+            else
+              git rm --ignore-unmatch -- "$relpath"
+            fi
+          done < /tmp/web-ota-paths.txt
+
+          # Protect target-specific Firebase config, rules, and native files unconditionally
+          git checkout HEAD -- firestore.rules contingency_firestore.rules firebase-applet-config.json capacitor.config.ts package.json package-lock.json android/ ios/ 2>/dev/null || true
+
+          git diff --cached --name-only > /tmp/web-ota-paths.txt
+          WEB_CSV=$(paste -sd ',' /tmp/web-ota-paths.txt || true)
+          test -n "$WEB_CSV"
+          mkdir -p /tmp/sync-tools
+          git show "aistudio/${SOURCE_BRANCH}:scripts/ota-preflight-check.mjs" > /tmp/sync-tools/ota-preflight-check.mjs
+          git show "aistudio/${SOURCE_BRANCH}:scripts/package-ota-bundle.mjs" > /tmp/sync-tools/package-ota-bundle.mjs
+          echo "web_csv=${WEB_CSV}" >> "$GITHUB_OUTPUT"
+
+          # Run strict secret, identity & web-only preflight check
+          node /tmp/sync-tools/ota-preflight-check.mjs
+          if [ -n "${WEB_CSV:-}" ]; then
+            node /tmp/sync-tools/ota-preflight-check.mjs --require-web-only --changed-files "${WEB_CSV}"
+          fi
+
+      - name: Allocate Next Strictly Greater Immutable Staging Version
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
+        id: semver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXISTING_TAGS=$(
+            {
+              git tag --list 'ota-*v7.0.*'
+              gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName'
+            } | sort -u | paste -sd ',' -
+          )
+          NEXT_JSON=$(node /tmp/sync-tools/aistudio-sync-classifier.mjs --next-version-from-tags "${EXISTING_TAGS}" --floor-patch 13 --json)
+          OTA_VERSION=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')
+          OTA_TAG=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).stagingTag)')
+          echo "ota_version=${OTA_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ota_tag=${OTA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Próxima versión staging inmutable asignada: ${OTA_VERSION} (tag ${OTA_TAG})"
+
+      - name: Install Dependencies
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
+        run: npm install --no-audit --no-fund
+
+      - name: Run TypeScript Lint & Full Regression Test Suites
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
+        env:
+          CI_ANDROID_ONLY: 'true'
+        run: |
+          set -euo pipefail
+          npm run lint
+          for suite in \
+            src/server/__tests__/otaUpdateSystemSuite.ts \
+            src/server/__tests__/adminOneClickOtaSuite.ts \
+            src/server/__tests__/definitiveOtaAutomationSuite.ts \
+            src/server/__tests__/adminAccessRepairSuite.ts \
+            src/server/__tests__/pwaStartupSessionSuite.ts \
+            src/server/__tests__/nativeGoogleAuthSuite.ts \
+            src/server/__tests__/nativeAndroidRestRepairSuite.ts \
+            src/server/__tests__/nativeCapacitorStage7aSuite.ts \
+            src/server/__tests__/offlineProductionReadinessSuite.ts \
+            src/server/__tests__/chileTimezoneCaloriesSuite.ts \
+            src/server/__tests__/routineCompletionRegressionSuite.ts \
+            src/server/__tests__/restPreAlertRegressionSuite.ts \
+            src/server/__tests__/treadmillAndRestIntegrationSuite.ts \
+            src/server/__tests__/liveCoachRealtimeSuite.ts \
+            src/server/__tests__/coachVoiceLiveAcceptanceSuite.ts \
+            src/server/__tests__/stagingFourFeaturesSuite.ts \
+            src/server/__tests__/coachTodayAndGeminiRepairSuite.ts \
+            src/server/__tests__/cloudflareCoachStagingSuite.ts \
+            src/server/__tests__/coachSmartDeloadRepairSuite.ts; do
+            if [ -f "$suite" ]; then
+              echo "▶ Ejecutando $suite"
+              npx tsx "$suite"
+            fi
+          done
+
+      - name: Build Compatible Web Bundle & Package Signed/Hashed Staging OTA ZIP
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
+        id: package_ota
+        env:
+          VITE_API_BASE_URL: ${{ vars.LAZCAKONG_API_BASE_URL || 'https://lazcakongym.ai.studio' }}
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ vars.LAZCAKONG_GOOGLE_WEB_CLIENT_ID || '13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com' }}
+          VITE_APP_VERSION: ${{ steps.semver.outputs.ota_version }}
+          VITE_OTA_CHANNEL: staging
+          VITE_OTA_PRODUCTION_ENABLED: 'false'
+          OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
+          OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
+          WEB_CSV: ${{ steps.apply_web.outputs.web_csv }}
+        run: |
+          set -euo pipefail
+          if grep -Eq "version: ['\"]7\\.0\\.[0-9]+['\"]|buildId: ['\"]7\\.0\\.[0-9]+-ota-release['\"]" vite.config.ts; then
+            echo '::error::El origen contiene una versión fija en Vite. Sincroniza la corrección real antes de publicar.'
+            exit 1
+          fi
+          npm run build
+          node /tmp/sync-tools/package-ota-bundle.mjs \
+            --channel staging \
+            --version "${{ steps.semver.outputs.ota_version }}" \
+            --min-native 70000 \
+            --changed-files "${WEB_CSV}" \
+            --bundle-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.semver.outputs.ota_tag }}" \
+            --notes "${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}"
+          ZIP_FILE="dist-ota/lazcakongym-ota-${{ steps.semver.outputs.ota_version }}.zip"
+          unzip -tq "$ZIP_FILE"
+          ZIP_SHA=$(sha256sum "$ZIP_FILE" | awk '{print $1}')
+          echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
+          cat dist-ota/SHA256SUMS.txt
+
+      - name: Publish Immutable Staging Pre-Release (Never Overwrites Existing Releases)
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_VERSION: ${{ steps.semver.outputs.ota_version }}
+          OTA_TAG: ${{ steps.semver.outputs.ota_tag }}
+          SOURCE_SHORT: ${{ steps.fetch_source.outputs.source_short }}
+          NATIVE_COUNT: ${{ steps.classify.outputs.native_count }}
+        run: |
+          set -euo pipefail
+          if gh release view "$OTA_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::La release ${OTA_TAG} ya existe; abortando para no sobrescribir artefactos publicados."
+            exit 1
+          fi
+          gh release create "$OTA_TAG" \
+            "dist-ota/lazcakongym-ota-${OTA_VERSION}.zip" \
+            "dist-ota/manifest.staging.json" \
+            "dist-ota/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "LAZCAKONG GYM Staging OTA v${OTA_VERSION} (${SOURCE_SHORT})" \
+            --notes "Paquete OTA web-only verificado automáticamente (compatible con APK v7.0.0 / versionCode 70000). Commit AI Studio: ${SOURCE_SHORT}. Archivos nativos separados fuera de OTA: ${NATIVE_COUNT}. La distribución a usuarios requiere 1 clic de autorización en el Panel Admin." \
+            --target "$GITHUB_SHA" --prerelease --latest=false
+          echo "Staging OTA ${OTA_TAG} publicado correctamente (producción intacta)."
+
+      - name: Verify Published Staging ZIP is Genuinely Downloadable & Matches SHA-256
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_VERSION: ${{ steps.semver.outputs.ota_version }}
+          OTA_TAG: ${{ steps.semver.outputs.ota_tag }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="lazcakongym-ota-${OTA_VERSION}.zip"
+          LOCAL_ZIP="dist-ota/${ZIP_NAME}"
+          PUBLIC_ZIP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${OTA_TAG}/${ZIP_NAME}"
+          VERIFY_DIR="/tmp/ota-verify-${OTA_VERSION}"
+          mkdir -p "$VERIFY_DIR"
+
+          cleanup_broken_release() {
+            echo "::error::El paquete ZIP OTA publicado falló la verificación real de descarga HTTPS o SHA-256. Eliminando pre-release ${OTA_TAG}."
+            gh release delete "$OTA_TAG" --repo "$GITHUB_REPOSITORY" --yes || true
+            exit 1
+          }
+
+          DOWNLOADED_OK=false
+          for attempt in 1 2 3; do
+            if curl -fsSL --retry 2 --max-time 30 "$PUBLIC_ZIP_URL" -o "${VERIFY_DIR}/${ZIP_NAME}"; then
+              DOWNLOADED_OK=true
+              break
+            fi
+            sleep 5
+          done
+          [ "$DOWNLOADED_OK" = "true" ] || cleanup_broken_release
+
+          EXPECTED_SHA=$(sha256sum "$LOCAL_ZIP" | awk '{print $1}')
+          ACTUAL_SHA=$(sha256sum "${VERIFY_DIR}/${ZIP_NAME}" | awk '{print $1}')
+          [ "$EXPECTED_SHA" = "$ACTUAL_SHA" ] || cleanup_broken_release
+          cmp -s "$LOCAL_ZIP" "${VERIFY_DIR}/${ZIP_NAME}" || cleanup_broken_release
+          unzip -tq "${VERIFY_DIR}/${ZIP_NAME}" || cleanup_broken_release
+          for asset in manifest.staging.json SHA256SUMS.txt; do
+            curl -fsSL --retry 3 --max-time 30 "https://github.com/${GITHUB_REPOSITORY}/releases/download/${OTA_TAG}/${asset}" -o "${VERIFY_DIR}/${asset}" || cleanup_broken_release
+            cmp -s "dist-ota/${asset}" "${VERIFY_DIR}/${asset}" || cleanup_broken_release
+          done
+
+          echo "✅ Paquete OTA ${ZIP_NAME} verificado como descargable por HTTPS con SHA-256 exacto (${ACTUAL_SHA})."
+          rm -rf "$VERIFY_DIR"
+
+      - name: Update Bridge State Marker ONLY After Verified Staging Publication
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.fetch_source.outputs.source_sha }}
+          OTA_VERSION: ${{ steps.semver.outputs.ota_version }}
+          OTA_TAG: ${{ steps.semver.outputs.ota_tag }}
+          ZIP_SHA: ${{ steps.package_ota.outputs.zip_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p docs
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync("/tmp/classification-report.json", "utf8"));
+            let prev = {};
+            try { prev = JSON.parse(fs.readFileSync("docs/aistudio-bridge-state.json", "utf8")); } catch {}
+            const next = {
+              schemaVersion: 2,
+              sourceRepository: "Lazcakong-33/LAZCAKONGYM-AISTUDIO",
+              distributionRepository: "Lazcakong-33/LAZCAKONGYM",
+              sourceCommit: process.env.SOURCE_SHA,
+              lastIntegratedWebCommit: process.env.SOURCE_SHA,
+              approvedPaths: report.buckets.web_ota,
+              otaPolicy: {
+                separateNativeFromWebOta: true,
+                neverOverwriteExistingReleases: true,
+                updateMarkerOnlyAfterVerifiedPublish: true,
+                apkBaselineVersionName: "7.0.0",
+                apkBaselineVersionCode: 70000,
+                capacitorMajor: 8,
+                requiresNewApkForCurrentWebImprovements: false
+              },
+              lastPublishedStaging: {
+                version: process.env.OTA_VERSION,
+                tag: process.env.OTA_TAG,
+                zipSha256: process.env.ZIP_SHA,
+                verifiedDownloadable: true,
+                verifiedAt: new Date().toISOString()
+              },
+              pendingIntegration: {
+                webOtaReady: false,
+                pendingNativeAndroidFiles: report.buckets.android_native,
+                pendingServerFiles: report.buckets.server,
+                pendingFirebaseFiles: report.buckets.firebase,
+                pendingDependencyFiles: report.buckets.dependencies
+              },
+              notes: prev.notes || "Sincronización web OTA verificada; cambios nativos/servidor/Firebase pendientes permanecen separados."
+            };
+            fs.writeFileSync("docs/aistudio-bridge-state.json", JSON.stringify(next, null, 2) + "\n", "utf8");
+          '
+          git config user.name "lazcakong-staging-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add docs/aistudio-bridge-state.json
+          git add -u
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(ota): verified web OTA v${OTA_VERSION} from AI Studio (${SOURCE_SHA:0:7})"
+            git push origin "HEAD:refs/heads/integration/aistudio-ota-latest"
+          fi
+
+      - name: Cleanup Remote Credentials
+        if: always()
+        shell: bash
+        run: |
+          git remote remove aistudio 2>/dev/null || true
