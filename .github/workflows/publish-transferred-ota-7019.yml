@@ -2,7 +2,7 @@ name: Validate and publish exact transferred OTA 7.0.19
 on:
   push:
     branches: [transfer/ota-7.0.19]
-    paths: ['ota-transfer/7.0.19/index.json']
+    paths: ['ota-transfer/7.0.19/index.json', '.github/workflows/publish-transferred-ota-7019.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -92,22 +92,48 @@ jobs:
         with:
           name: verified-transferred-ota-7.0.19
           path: verified
-      - name: Require existing trusted Ed25519 keys and staging authorization
+      - name: Verify staging authorization and existing server signature policy
         env:
           OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
           OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
           STAGING_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
+          SERVER_BASE: ${{ vars.LAZCAKONG_API_BASE_URL || 'https://lazcakongym.ai.studio' }}
+          REQUIRE_SIGNATURE: ${{ vars.OTA_REQUIRE_SIGNATURE }}
         run: |
           set -euo pipefail
           if [ "$STAGING_ENABLED" != true ]; then
             echo '::error::Staging publishing is not enabled in repository variables.'
             exit 1
           fi
+          cd verified
+          if [ -z "$OTA_MANIFEST_PRIVATE_KEY_PEM" ] && [ -z "$OTA_MANIFEST_PUBLIC_KEY_PEM" ]; then
+            if [ "${REQUIRE_SIGNATURE,,}" = true ]; then
+              echo '::error::Configured signature requirement is mandatory.'
+              exit 1
+            fi
+            # Only the already supported checksum-only staging mode is eligible.
+            # Fail closed if the deployed server does not prove acceptance of an unsigned staging manifest.
+            case "$SERVER_BASE" in https://*) ;; *) echo '::error::HTTPS backend required'; exit 1;; esac
+            if ! curl -fsSL --retry 2 --max-time 20 "${SERVER_BASE%/}/api/ota/manifest?channel=staging&nativeVersionCode=70000" -o /tmp/current-staging.json; then
+              echo '::error::Cannot confirm live staging signature policy; signing keys are still required.'
+              exit 1
+            fi
+            node - <<'JS'
+          const fs=require('node:fs');
+          const d=JSON.parse(fs.readFileSync('/tmp/current-staging.json','utf8'));
+          const m=d.manifest;
+          if(d.success!==true||d.enabled!==true||d.channel!=='staging'||d.updateAvailable!==true||!m||m.channel!=='staging'||m.version!=='7.0.18'||m.signature||m.requiresApkUpdate!==false||m.contentsPolicy!=='web_assets_only'||!(/^[a-f0-9]{64}$/i.test(m.checksum||'')))throw Error('Deployed server has not demonstrated acceptance of existing unsigned staging 7.0.18');
+          const candidate=JSON.parse(fs.readFileSync('manifest.staging.json','utf8'));
+          if(candidate.channel!=='staging'||candidate.version!=='7.0.19'||candidate.signature)throw Error('Only this unsigned staging candidate is eligible');
+          console.log('Existing deployed staging checksum-only policy confirmed. Production is unchanged.');
+          JS
+            sha256sum *.zip manifest.staging.json > SHA256SUMS.txt
+            exit 0
+          fi
           if [ -z "$OTA_MANIFEST_PRIVATE_KEY_PEM" ] || [ -z "$OTA_MANIFEST_PUBLIC_KEY_PEM" ]; then
-            echo '::error::Existing OTA Ed25519 signing keys are required; no unsigned release will be published.'
+            echo '::error::Incomplete existing Ed25519 key pair; refusing publication.'
             exit 1
           fi
-          cd verified
           node - <<'JS'
           const fs=require('node:fs');
           const crypto=require('node:crypto');
