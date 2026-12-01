@@ -1,0 +1,148 @@
+name: Validate and publish exact transferred OTA 7.0.19
+on:
+  push:
+    branches: [transfer/ota-7.0.19]
+    paths: ['ota-transfer/7.0.19/index.json']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lazcakong-staging-7019-transfer
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Reassemble and validate exact private candidate
+        run: |
+          set -euo pipefail
+          mkdir verified
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zipfile
+          from pathlib import Path
+          c=json.loads(Path('ota-transfer/7.0.19/index.json').read_text())
+          m=c['manifest']
+          assert m['version']=='7.0.19' and m['channel']=='staging'
+          assert m['contentsPolicy']=='web_assets_only' and m['minNativeVersionCode']==70000
+          assert m['capacitorMajor']==8 and m['requiresApkUpdate'] is False and m['urgency']=='optional'
+          assert m['url']=='https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.19/lazcakongym-ota-7.0.19.zip'
+          chunks=[]
+          for i,p in enumerate(c['parts']):
+              assert p['path']==f'ota-transfer/7.0.19/part-{i:03d}.bin'
+              b=Path(p['path']).read_bytes()
+              assert hashlib.sha256(b).hexdigest()==p['sha256']
+              chunks.append(b)
+          b=b''.join(chunks)
+          digest=hashlib.sha256(b).hexdigest()
+          assert digest==m['checksum']=='9fcdaeda7fc91eb2b675d56b4404d692fdf81de8d9dec63b61a96b532183f6ad'
+          out=Path('verified/lazcakongym-ota-7.0.19.zip')
+          out.write_bytes(b)
+          with zipfile.ZipFile(out) as z:
+              assert z.testzip() is None and 'index.html' in z.namelist()
+              for n in z.namelist():
+                  p=pathlib.PurePosixPath(n)
+                  assert not p.is_absolute() and '..' not in p.parts and not any(x.startswith('.') for x in p.parts)
+                  assert p.suffix.lower() in {'.html','.css','.js','.json','.webmanifest','.txt','.png','.gif','.ico','.jpg','.svg','.webp','.woff','.woff2','.jpeg','.mp4','.webm','.avif','.ogg','.mp3','.wav','.ttf','.otf'}
+                  assert p.name not in {'google-services.json','serviceAccountKey.json'}
+              js=b''.join(z.read(n) for n in z.namelist() if n.startswith('assets/') and n.endswith('.js'))
+              for marker in [m['buildId'],'ACTUALIZAR AHORA']:
+                  assert marker.encode() in js
+              z.extractall('web')
+          m['compiledBuildId']=m['buildId']
+          m['buildId']=m['version']+'-ota-'+digest[:8]
+          m['releaseNotes']='Actualización web de prueba: mejoras de Coach y audio web. Los cambios nativos y del servidor requieren validación independiente. Distribución general pendiente de autorización.'
+          Path('verified/manifest.staging.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Verify mobile web startup
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8847 --bind 127.0.0.1 --directory web >/tmp/ota-web.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          npm install --prefix "$RUNNER_TEMP/smoke" --no-audit --no-fund playwright-core@1.56.1
+          NODE_PATH="$RUNNER_TEMP/smoke/node_modules" node - <<'JS'
+          const { chromium } = require('playwright-core');
+          (async()=>{
+            const browser=await chromium.launch({channel:'chrome',args:['--no-sandbox']});
+            try{
+              const page=await browser.newPage({viewport:{width:393,height:852},isMobile:true});
+              await page.goto('http://127.0.0.1:8847',{waitUntil:'domcontentloaded'});
+              await page.waitForFunction(()=>document.querySelector('#root')?.innerText.trim().length>20,undefined,{timeout:30000});
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-transferred-ota-7.0.19
+          path: verified/
+          if-no-files-found: error
+  staging:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-transferred-ota-7.0.19
+          path: verified
+      - name: Require existing trusted Ed25519 keys and staging authorization
+        env:
+          OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
+          OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
+          STAGING_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [ "$STAGING_ENABLED" != true ]; then
+            echo '::error::Staging publishing is not enabled in repository variables.'
+            exit 1
+          fi
+          if [ -z "$OTA_MANIFEST_PRIVATE_KEY_PEM" ] || [ -z "$OTA_MANIFEST_PUBLIC_KEY_PEM" ]; then
+            echo '::error::Existing OTA Ed25519 signing keys are required; no unsigned release will be published.'
+            exit 1
+          fi
+          cd verified
+          node - <<'JS'
+          const fs=require('node:fs');
+          const crypto=require('node:crypto');
+          const p='manifest.staging.json';
+          const m=JSON.parse(fs.readFileSync(p));
+          const clean=k=>k.replace(/\\n/g,'\n');
+          const priv=crypto.createPrivateKey(clean(process.env.OTA_MANIFEST_PRIVATE_KEY_PEM));
+          const pub=crypto.createPublicKey(clean(process.env.OTA_MANIFEST_PUBLIC_KEY_PEM));
+          if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('Invalid existing key algorithm');
+          const payload=Buffer.from([m.version,m.buildId,m.channel,m.url,m.checksum,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
+          const sig=crypto.sign(null,payload,priv);
+          if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
+          m.signature=sig.toString('base64');m.signatureAlgorithm='ed25519';
+          fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n');
+          JS
+          sha256sum *.zip manifest.staging.json > SHA256SUMS.txt
+      - name: Publish only staging and verify HTTPS bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd verified
+          sha256sum -c SHA256SUMS.txt
+          tag=ota-staging-v7.0.19
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo '::error::Release already exists; not overwriting.'
+            exit 1
+          fi
+          printf '%s\n\n<!-- LAZCAKONG_STAGING_MANIFEST_BASE64:%s -->\n' "$(jq -r .releaseNotes manifest.staging.json)" "$(base64 -w0 manifest.staging.json)" > notes.txt
+          gh release create "$tag" lazcakongym-ota-7.0.19.zip manifest.staging.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'LAZCAKONG GYM Staging OTA v7.0.19 (9219edfa)' --notes-file notes.txt --prerelease --latest=false
+          mkdir downloaded
+          for asset in lazcakongym-ota-7.0.19.zip manifest.staging.json SHA256SUMS.txt; do
+            if ! curl -fsSL --retry 3 --max-time 60 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset" -o "downloaded/$asset" || ! cmp -s "$asset" "downloaded/$asset"; then
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+              exit 1
+            fi
+          done
+          (cd downloaded && sha256sum -c SHA256SUMS.txt)

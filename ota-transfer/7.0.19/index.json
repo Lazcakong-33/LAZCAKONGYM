@@ -1,0 +1,105 @@
+{
+  "manifest": {
+    "version": "7.0.19",
+    "buildId": "7.0.19-ota-9219edfa9597",
+    "channel": "staging",
+    "url": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.19/lazcakongym-ota-7.0.19.zip",
+    "checksum": "9fcdaeda7fc91eb2b675d56b4404d692fdf81de8d9dec63b61a96b532183f6ad",
+    "contentsPolicy": "web_assets_only",
+    "changedScopes": [
+      "ui",
+      "library",
+      "react_ts",
+      "assets"
+    ],
+    "requiresApkUpdate": false,
+    "apkDownloadUrl": "https://github.com/Lazcakong-33/LAZCAKONGYM/releases/latest/download/app-release.apk",
+    "urgency": "optional",
+    "minNativeVersionCode": 70000,
+    "capacitorMajor": 8,
+    "releaseNotes": "Candidato privado: reparación Coach y sincronización. No autorizado para distribución.",
+    "publishedAt": "2026-12-01T16:27:26.342Z"
+  },
+  "parts": [
+    {
+      "path": "ota-transfer/7.0.19/part-000.bin",
+      "sha256": "bf3fc0730a2411b0af793054dad7ab76375b81ace05ed611992fea59735f3bb2"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-001.bin",
+      "sha256": "95a3625ea577ce864fe3ee586e19e444bde254350582d322f9131124eb20a821"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-002.bin",
+      "sha256": "63f5c8705cec0ff36ce234f61458118e0020b4f8300723635ec8e19ec95eb000"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-003.bin",
+      "sha256": "189098d2a26d69bbf3c1b8d55135b64509b486fe5a662f7a2f21d74bf831b5fc"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-004.bin",
+      "sha256": "4c4cf6a7f16aeb36b66ed227b74866696e693314a28ac3305f0cdc3a31b09a80"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-005.bin",
+      "sha256": "65eaba7c2d370e3d7720658d26cddebac7def61b801cd87a66081915d34b87a8"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-006.bin",
+      "sha256": "a89060698b8cc9f4b98057090afcbe0e98bbc41d5e4c00498403e8d9f090e5e7"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-007.bin",
+      "sha256": "bca40fc554b3e89b19e9ce4ade13450ace71ecdc7e1a25b50af1a8c53a03b91a"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-008.bin",
+      "sha256": "ecb4f4ad8ee083a960fb54120cb8e2390157922d566dd8585ca8af830d4a4907"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-009.bin",
+      "sha256": "0983f093ddd9368da8287b23a1d8c4ffe2711f0c2e5036bdc5775a90458e4a80"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-010.bin",
+      "sha256": "7c1bce20aa9f379c552b4ed127b94f8ef99787a6a7fa3281ff941191a81d47ad"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-011.bin",
+      "sha256": "f8d1620b223f16ee3c6dcf7d22c323f964f9bc68c3e2115ba121e6189920d3e5"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-012.bin",
+      "sha256": "e305ea0db4bfce30aadf08ab6f9f0e1db67ab6f1bbaab47d07b1777954abd701"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-013.bin",
+      "sha256": "a9c1054a82824fd9d0ff3f10e4183834e4bcb80720e3dbbcc4eef25918d1e286"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-014.bin",
+      "sha256": "52cc48095ac41c181f77856ac8b5d278c43caff0994d71bf1fbb5f8e896942fd"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-015.bin",
+      "sha256": "8dc71fb9e8762893dac6dd864a011fa5e66d1b2d9e9ef8909c17f1a433ff5e93"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-016.bin",
+      "sha256": "f2643c5c999b10b6c7e05f74ed89d4ecce24a20169656cf58207034a336dd87b"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-017.bin",
+      "sha256": "2fdce6dca914a167f5a87e43ef55355ada4725019b0f9804ba94769c061feca3"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-018.bin",
+      "sha256": "a6b8dbc7fe64d94c4fa98ec4e48a95864a9a703f16e0faab9e210511c144daa7"
+    },
+    {
+      "path": "ota-transfer/7.0.19/part-019.bin",
+      "sha256": "eb9f942912cf67632b3649b5f0aa9c27d5e17d1ed0bb2368e7c12512b86e84c7"
+    }
+  ]
+}
