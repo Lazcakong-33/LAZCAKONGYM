@@ -1,0 +1,276 @@
+name: Automatic verified AI Studio OTA staging
+on:
+  push:
+    branches: [main, ci/automatic-ota-artifact-bridge]
+    paths: ['.github/workflows/automatic-aistudio-ota.yml']
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lazcakong-automatic-staging-release
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+      version: ${{ steps.plan.outputs.version }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+    steps:
+      - name: Find the newest tested private main candidate
+        id: plan
+        env:
+          SOURCE_READER: ${{ secrets.AISTUDIO_ARTIFACT_READ_PAT }}
+          SOURCE_REPO: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
+          PUBLIC_TOKEN: ${{ github.token }}
+          PUBLISH_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
+        run: |
+          set -euo pipefail
+          echo 'ready=false' >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH_ENABLED" != true ]; then
+            echo '::notice::Staging publication disabled by repository owner.'
+            exit 0
+          fi
+          if [ -z "$SOURCE_READER" ]; then
+            echo '::warning::Configure AISTUDIO_ARTIFACT_READ_PAT with read-only Actions and Contents access to LAZCAKONGYM-AISTUDIO-SYNC.'
+            exit 0
+          fi
+          GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp > /tmp/public-releases.json
+          GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > /tmp/public-tags.txt
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/commits/main" --jq .sha > /tmp/source-head
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/private-staging-ota.yml/runs?branch=main&per_page=15" > /tmp/source-runs.json
+          python3 - <<'PY'
+          import json, pathlib, re, os
+          from pathlib import Path
+          releases=[r for page in json.loads(Path('/tmp/public-releases.json').read_text()) for r in page]
+          staging=[r for r in releases if not r.get('draft') and re.fullmatch(r'ota-staging-v7\.0\.\d+',r.get('tag_name',''))]
+          if not staging: raise SystemExit('No trusted initial staging baseline')
+          last=max(staging,key=lambda r:int(r['tag_name'].split('.')[-1]))
+          marker=re.search(r'<!-- LAZCAKONG_SOURCE_COMMIT:([0-9a-f]{40}) -->',last.get('body') or '')
+          if marker: baseline=marker.group(1)
+          elif last['tag_name']=='ota-staging-v7.0.19':
+              baseline='705261fac502dad54e789a215a0c604a6c2840dd'
+          else: raise SystemExit('Latest staging release has no verified source baseline; review before continuing')
+          head=Path('/tmp/source-head').read_text().strip()
+          assert re.fullmatch(r'[0-9a-f]{40}',head)
+          Path('/tmp/bridge-baseline').write_text(baseline)
+          if head==baseline:
+              print('No unpublished source commit.')
+              raise SystemExit(0)
+          runs=json.loads(Path('/tmp/source-runs.json').read_text())['workflow_runs']
+          candidates=[r for r in runs if r.get('head_sha')==head and r.get('head_branch')=='main' and r.get('event') in {'push','workflow_dispatch','schedule'}]
+          if not candidates:
+              print('Current main commit has no candidate workflow run yet.')
+              raise SystemExit(0)
+          run=max(candidates,key=lambda r:(r['run_number'],r.get('run_attempt',1)))
+          if run.get('status')!='completed' or run.get('conclusion')!='success':
+              print('Current main candidate has not passed all source tests; no publication.')
+              raise SystemExit(0)
+          Path('/tmp/bridge-run-id').write_text(str(run['id']))
+          Path('/tmp/bridge-head').write_text(head)
+          PY
+          if [ ! -f /tmp/bridge-run-id ]; then exit 0; fi
+          baseline=$(cat /tmp/bridge-baseline)
+          head=$(cat /tmp/bridge-head)
+          run_id=$(cat /tmp/bridge-run-id)
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/compare/$baseline...$head?per_page=100" > /tmp/source-diff.json
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" > /tmp/source-artifacts.json
+          python3 - <<'PY'
+          import json, pathlib, re
+          from pathlib import Path
+          d=json.loads(Path('/tmp/source-diff.json').read_text())
+          if d.get('status')!='ahead' or d.get('merge_base_commit',{}).get('sha')!=Path('/tmp/bridge-baseline').read_text():
+              raise SystemExit('Source is not a fast-forward from the last verified OTA; review required')
+          files=d.get('files')
+          if not isinstance(files,list) or len(files)>=300: raise SystemExit('Incomplete source diff; manual scope review required')
+          def scope(p):
+              if re.match(r'^(?:\.github/|docs/|scripts/|src/server/__tests__/|src/.*/__tests__/)',p) or p.endswith(('.md','.test.ts','.test.tsx','.test.mjs')):
+                  return 'non-runtime'
+              if re.match(r'^(?:src/server/|src/[^/]*firebase|src/[^/]+/[^/]*firebase|android/|ios/|server\.ts$|capacitor\.config\.|package(?:-lock)?\.json$|firestore\.|contingency_firestore\.|firebase-applet-config)',p,re.I):
+                  return 'separate-validation'
+              if p.startswith(('src/','public/')) or p in {'index.html','vite.config.ts'}:
+                  return 'web'
+              return 'separate-validation'
+          paths=[p for f in files for p in (f.get('filename'),f.get('previous_filename')) if p]
+          if not any(scope(p)=='web' for p in paths):
+              print('No web change since last published source; no duplicate release.')
+              raise SystemExit(0)
+          if any(scope(p)=='separate-validation' for p in paths):
+              raise SystemExit('Mixed web/native/server/Firebase/dependency changes need independent validation; no automatic OTA')
+          head=Path('/tmp/bridge-head').read_text()
+          a=json.loads(Path('/tmp/source-artifacts.json').read_text())['artifacts']
+          matches=[]
+          for item in a:
+              m=re.fullmatch(r'private-staging-ota-(7\.0\.\d+)-'+head,item.get('name',''))
+              if m and not item.get('expired'): matches.append((m.group(1),item))
+          if len(matches)!=1: raise SystemExit('Expected one current private OTA artifact')
+          version,item=matches[0]
+          tags=Path('/tmp/public-tags.txt').read_text().splitlines()
+          releases=[r for page in json.loads(Path('/tmp/public-releases.json').read_text()) for r in page]
+          tags += [r.get('tag_name','') for r in releases]
+          patches=[int(m.group(1)) for t in tags if (m:=re.fullmatch(r'(?:ota-(?:staging|production)-)?v?7\.0\.(\d+)',t))]
+          if int(version.split('.')[-1])<=max([19]+patches):
+              raise SystemExit('Candidate version already reserved; rebuild source candidate with next version')
+          if int(item.get('size_in_bytes',0))>100_000_000: raise SystemExit('Candidate exceeds transfer limit')
+          Path('/tmp/bridge-artifact-id').write_text(str(item['id']))
+          Path('/tmp/bridge-version').write_text(version)
+          PY
+          if [ ! -f /tmp/bridge-artifact-id ]; then exit 0; fi
+          artifact_id=$(cat /tmp/bridge-artifact-id)
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/artifacts/$artifact_id/zip" > /tmp/source-candidate.zip
+          echo "version=$(cat /tmp/bridge-version)" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$head" >> "$GITHUB_OUTPUT"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.plan.outputs.ready == 'true'
+        with:
+          node-version: '22'
+      - name: Validate exact candidate manifest, ZIP, build identity and assets
+        if: steps.plan.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          SOURCE_SHA: ${{ steps.plan.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          mkdir verified web
+          python3 - <<'PY'
+          import os,json,zipfile,hashlib,pathlib,stat,re
+          from pathlib import Path
+          version=os.environ['VERSION']; source=os.environ['SOURCE_SHA']
+          zipname=f'lazcakongym-ota-{version}.zip'
+          with zipfile.ZipFile('/tmp/source-candidate.zip') as a:
+              assert sum(i.file_size for i in a.infolist())<=120_000_000
+              assert a.read('candidate-report/source-commit.txt').decode().strip()==source
+              m=json.loads(a.read('dist-ota/manifest.staging.json'))
+              bundle=a.read('dist-ota/'+zipname)
+          digest=hashlib.sha256(bundle).hexdigest()
+          assert m['version']==version and m['channel']=='staging'
+          assert m['buildId']==version+'-ota-'+source[:12]
+          assert m['checksum']==digest and m['contentsPolicy']=='web_assets_only'
+          assert m['minNativeVersionCode']==70000 and m['capacitorMajor']==8
+          assert m['requiresApkUpdate'] is False and m['urgency']=='optional'
+          assert not m.get('signature')
+          assert m['url']==f'https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v{version}/{zipname}'
+          out=Path('verified')/zipname
+          out.write_bytes(bundle)
+          with zipfile.ZipFile(out) as z:
+              entries=z.infolist()
+              assert len(entries)<=15000 and sum(i.file_size for i in entries)<=250_000_000
+              assert len({i.filename for i in entries})==len(entries)
+              assert 'index.html' in z.namelist() and z.testzip() is None
+              for i in entries:
+                  p=pathlib.PurePosixPath(i.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and not any(x.startswith('.') for x in p.parts)
+                  assert '\\' not in i.filename and not stat.S_ISLNK(i.external_attr>>16)
+                  assert p.suffix.lower() in {'.html','.css','.js','.json','.webmanifest','.txt','.png','.gif','.ico','.jpg','.svg','.webp','.woff','.woff2','.jpeg','.mp4','.webm','.avif','.ogg','.mp3','.wav','.ttf','.otf'}
+                  assert p.name not in {'google-services.json','serviceAccountKey.json'}
+              js=b''.join(z.read(i) for i in entries if i.filename.startswith('assets/') and i.filename.endswith('.js'))
+              assert m['buildId'].encode() in js and b'ACTUALIZAR AHORA' in js
+              assert not re.search(rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=]{32}',js)
+              z.extractall('web')
+          m['compiledBuildId']=m['buildId']
+          m['buildId']=version+'-ota-'+digest[:8]
+          m['sourceCommit']=source
+          m['releaseNotes']='Actualización web automática verificada. Distribución a usuarios pendiente de autorización del administrador.'
+          Path('verified/manifest.staging.json').write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Smoke test mobile startup without secrets
+        if: steps.plan.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8847 --bind 127.0.0.1 --directory web >/tmp/ota-web.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          npm install --prefix "$RUNNER_TEMP/smoke" --no-audit --no-fund playwright-core@1.56.1
+          NODE_PATH="$RUNNER_TEMP/smoke/node_modules" node - <<'JS'
+          const {chromium}=require('playwright-core');
+          (async()=>{
+            const b=await chromium.launch({channel:'chrome',args:['--no-sandbox']});
+            try {
+              const p=await b.newPage({viewport:{width:393,height:852},isMobile:true});
+              await p.goto('http://127.0.0.1:8847',{waitUntil:'domcontentloaded'});
+              await p.waitForFunction(()=>document.querySelector('#root')?.innerText.trim().length>20,undefined,{timeout:30000});
+            } finally {await b.close();}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.ready == 'true'
+        with:
+          name: validated-automatic-staging
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: validate
+    if: needs.validate.outputs.ready == 'true' && github.ref == 'refs/heads/main' && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-automatic-staging
+          path: verified
+      - name: Sign verified candidate using existing Ed25519 keys
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
+          OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          cd verified
+          node - <<'JS'
+          const fs=require('node:fs'),crypto=require('node:crypto');
+          const p='manifest.staging.json',m=JSON.parse(fs.readFileSync(p));
+          const version=process.env.VERSION, source=process.env.SOURCE_SHA;
+          if(!/^7\.0\.\d+$/.test(version)||!(/^[0-9a-f]{40}$/.test(source)))throw Error('Invalid identity');
+          const digest=crypto.createHash('sha256').update(fs.readFileSync('lazcakongym-ota-'+version+'.zip')).digest('hex');
+          if(m.version!==version||m.sourceCommit!==source||m.channel!=='staging'||m.checksum!==digest||m.buildId!==version+'-ota-'+digest.slice(0,8)||m.compiledBuildId!==version+'-ota-'+source.slice(0,12)||m.contentsPolicy!=='web_assets_only'||m.minNativeVersionCode!==70000||m.capacitorMajor!==8||m.requiresApkUpdate!==false||m.urgency!=='optional'||m.url!=='https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v'+version+'/lazcakongym-ota-'+version+'.zip')throw Error('Candidate mismatch');
+          const clean=k=>(k||'').replace(/\\n/g,'\n');
+          const priv=crypto.createPrivateKey(clean(process.env.OTA_MANIFEST_PRIVATE_KEY_PEM));
+          const pub=crypto.createPublicKey(clean(process.env.OTA_MANIFEST_PUBLIC_KEY_PEM));
+          if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('Existing Ed25519 pair required');
+          const payload=Buffer.from([m.version,m.buildId,m.channel,m.url,m.checksum,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
+          const sig=crypto.sign(null,payload,priv);
+          if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
+          m.signature=sig.toString('base64');m.signatureAlgorithm='ed25519';
+          fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n');
+          JS
+          sha256sum *.zip manifest.staging.json > SHA256SUMS.txt
+      - name: Publish immutable staging prerelease and verify HTTPS bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          cd verified
+          tag="ota-staging-v$VERSION"
+          zip="lazcakongym-ota-$VERSION.zip"
+          sha256sum -c SHA256SUMS.txt
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo '::notice::Version already published. No overwrite.'
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > /tmp/recheck-tags
+          VERSION="$VERSION" python3 - <<'PY'
+          import re,os
+          versions=[int(m.group(1)) for t in open('/tmp/recheck-tags') if (m:=re.fullmatch(r'(?:ota-(?:staging|production)-)?v?7\.0\.(\d+)',t.strip()))]
+          assert int(os.environ['VERSION'].split('.')[-1])>max([19]+versions)
+          PY
+          printf '%s\n\n<!-- LAZCAKONG_SOURCE_COMMIT:%s -->\n<!-- LAZCAKONG_STAGING_MANIFEST_BASE64:%s -->\n' "$(jq -r .releaseNotes manifest.staging.json)" "$SOURCE_SHA" "$(base64 -w0 manifest.staging.json)" > notes.txt
+          gh release create "$tag" "$zip" manifest.staging.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "LAZCAKONG GYM Staging OTA v$VERSION (${SOURCE_SHA:0:7})" --notes-file notes.txt --prerelease --latest=false
+          mkdir downloaded
+          for asset in "$zip" manifest.staging.json SHA256SUMS.txt; do
+            if ! curl -fsSL --retry 3 --max-time 60 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset" -o "downloaded/$asset" || ! cmp -s "$asset" "downloaded/$asset"; then
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+              exit 1
+            fi
+          done
+          (cd downloaded && sha256sum -c SHA256SUMS.txt)
+          echo 'Signed staging release ready for administrator authorization.'
