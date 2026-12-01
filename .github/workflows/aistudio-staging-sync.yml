@@ -36,6 +36,7 @@ concurrency:
 
 jobs:
   sync-and-publish-staging-ota:
+    if: github.event_name == 'workflow_dispatch' && vars.LAZCAKONG_LEGACY_BRIDGE_ENABLED == 'true'
     name: Separate Web OTA, Validate & Publish Staging Release
     runs-on: ubuntu-latest
     timeout-minutes: 25
