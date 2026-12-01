@@ -296,6 +296,7 @@ jobs:
           OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
           OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
           PUBLISH_ENABLED: ${{ github.event_name != 'push' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+          RELEASE_NOTES: ${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}
           WEB_CSV: ${{ steps.apply_web.outputs.web_csv }}
         run: |
           set -euo pipefail
@@ -315,9 +316,37 @@ jobs:
             --min-native 70000 \
             --changed-files "${WEB_CSV}" \
             --bundle-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.semver.outputs.ota_tag }}" \
-            --notes "${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}"
+            --notes "$RELEASE_NOTES"
           ZIP_FILE="dist-ota/lazcakongym-ota-${{ steps.semver.outputs.ota_version }}.zip"
           unzip -tq "$ZIP_FILE"
+          node - "$ZIP_FILE" <<'JS'
+          const fs = require('node:fs');
+          const {createHash, sign, verify} = require('node:crypto');
+          const zip = process.argv[2];
+          const path = 'dist-ota/manifest.staging.json';
+          const m = JSON.parse(fs.readFileSync(path));
+          const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+          const digest = hash(fs.readFileSync(zip));
+          if (m.checksum !== digest || m.channel !== 'staging' || m.minNativeVersionCode !== 70000 || m.capacitorMajor !== 8 || m.requiresApkUpdate !== false) throw Error('Incompatible staging package');
+          m.compiledBuildId = m.buildId;
+          m.buildId = m.version + '-ota-' + digest.slice(0,8);
+          const key = process.env.OTA_MANIFEST_PRIVATE_KEY_PEM;
+          const pub = process.env.OTA_MANIFEST_PUBLIC_KEY_PEM;
+          if (key || pub || process.env.PUBLISH_ENABLED === 'true') {
+            if (!key || !pub) throw Error('Both Ed25519 keys required');
+            const clean = k => k.replace(/\\n/g,'\n');
+            const privateKey = require('node:crypto').createPrivateKey(clean(key));
+            const publicKey = require('node:crypto').createPublicKey(clean(pub));
+            if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') throw Error('Wrong signature algorithm');
+            const payload = Buffer.from([m.version,m.buildId,m.channel,m.url,digest,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
+            const signature = sign(null,payload,privateKey);
+            if (!verify(null,payload,publicKey,signature)) throw Error('Ed25519 verification failed');
+            m.signature = signature.toString('base64');
+            m.signatureAlgorithm = 'ed25519';
+          }
+          fs.writeFileSync(path, JSON.stringify(m,null,2)+'\n');
+          fs.writeFileSync('dist-ota/SHA256SUMS.txt', digest+'  '+zip.split('/').pop()+'\n'+hash(fs.readFileSync(path))+'  manifest.staging.json\n');
+          JS
           ZIP_SHA=$(sha256sum "$ZIP_FILE" | awk '{print $1}')
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
           cat dist-ota/SHA256SUMS.txt
@@ -337,13 +366,14 @@ jobs:
             echo "::error::La release ${OTA_TAG} ya existe; abortando para no sobrescribir artefactos publicados."
             exit 1
           fi
+          printf 'Commit AI Studio: %s\n\n<!-- LAZCAKONG_STAGING_MANIFEST_BASE64:%s -->\n' "$SOURCE_SHORT" "$(base64 -w0 dist-ota/manifest.staging.json)" > /tmp/verified-staging-notes.txt
           gh release create "$OTA_TAG" \
             "dist-ota/lazcakongym-ota-${OTA_VERSION}.zip" \
             "dist-ota/manifest.staging.json" \
             "dist-ota/SHA256SUMS.txt" \
             --repo "$GITHUB_REPOSITORY" \
             --title "LAZCAKONG GYM Staging OTA v${OTA_VERSION} (${SOURCE_SHORT})" \
-            --notes "Paquete OTA web-only verificado automáticamente (compatible con APK v7.0.0 / versionCode 70000). Commit AI Studio: ${SOURCE_SHORT}. Archivos nativos separados fuera de OTA: ${NATIVE_COUNT}. La distribución a usuarios requiere 1 clic de autorización en el Panel Admin." \
+            --notes-file /tmp/verified-staging-notes.txt \
             --target "$GITHUB_SHA" --prerelease --latest=false
           echo "Staging OTA ${OTA_TAG} publicado correctamente (producción intacta)."
 
