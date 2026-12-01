@@ -1,6 +1,9 @@
 name: 'AI Studio -> Staging OTA Sync (LazcaKong Gym)'
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aistudio-staging-sync.yml']
   workflow_dispatch:
     inputs:
       source_branch:
@@ -48,11 +51,38 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Select private source authentication
+        id: source_auth
+        env:
+          READ_TOKEN: ${{ secrets.AISTUDIO_SOURCE_PAT }}
+          APP_ID: ${{ vars.AISTUDIO_READER_APP_ID }}
+          APP_KEY: ${{ secrets.AISTUDIO_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$READ_TOKEN" ]]; then
+            echo "app=false" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$APP_ID" && -n "$APP_KEY" ]]; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Configure AISTUDIO_SOURCE_PAT or a reader GitHub App installation for LAZCAKONGYM-AISTUDIO-SYNC."
+            exit 1
+          fi
+
+      - name: Obtain short-lived private repository reader
+        if: steps.source_auth.outputs.app == 'true'
+        id: reader
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.AISTUDIO_READER_APP_ID }}
+          private-key: ${{ secrets.AISTUDIO_READER_APP_PRIVATE_KEY }}
+          owner: Lazcakong-33
+          repositories: LAZCAKONGYM-AISTUDIO-SYNC
+          permission-contents: read
+
       - name: Fetch Private AI Studio Source Repo (Read-Only)
         id: fetch_source
         shell: bash
         env:
-          AISTUDIO_SOURCE_PAT: ${{ secrets.AISTUDIO_SOURCE_PAT }}
+          AISTUDIO_SOURCE_PAT: ${{ steps.reader.outputs.token || secrets.AISTUDIO_SOURCE_PAT }}
           SOURCE_BRANCH: ${{ inputs.source_branch || github.event.client_payload.source_branch || 'main' }}
         run: |
           set -euo pipefail
@@ -265,6 +295,7 @@ jobs:
           VITE_OTA_PRODUCTION_ENABLED: 'false'
           OTA_MANIFEST_PRIVATE_KEY_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
           OTA_MANIFEST_PUBLIC_KEY_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
+          PUBLISH_ENABLED: ${{ github.event_name != 'push' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
           WEB_CSV: ${{ steps.apply_web.outputs.web_csv }}
         run: |
           set -euo pipefail
@@ -273,6 +304,10 @@ jobs:
             exit 1
           fi
           npm run build
+          if [[ "${PUBLISH_ENABLED:-}" == true && ( -z "${OTA_MANIFEST_PRIVATE_KEY_PEM:-}" || -z "${OTA_MANIFEST_PUBLIC_KEY_PEM:-}" ) ]]; then
+            echo "::error::Signed publication requires both configured OTA manifest keys."
+            exit 1
+          fi
           node /tmp/sync-tools/package-ota-bundle.mjs \
             --channel staging \
             --version "${{ steps.semver.outputs.ota_version }}" \
@@ -288,7 +323,7 @@ jobs:
           cat dist-ota/SHA256SUMS.txt
 
       - name: Publish Immutable Staging Pre-Release (Never Overwrites Existing Releases)
-        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && github.event_name != 'push' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -313,7 +348,7 @@ jobs:
           echo "Staging OTA ${OTA_TAG} publicado correctamente (producción intacta)."
 
       - name: Verify Published Staging ZIP is Genuinely Downloadable & Matches SHA-256
-        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && github.event_name != 'push' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -357,7 +392,7 @@ jobs:
           rm -rf "$VERIFY_DIR"
 
       - name: Update Bridge State Marker ONLY After Verified Staging Publication
-        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
+        if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' && github.event_name != 'push' && inputs.dry_run != true && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true' }}
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.fetch_source.outputs.source_sha }}
