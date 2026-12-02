@@ -242,9 +242,10 @@ jobs:
           const sig=crypto.sign(null,payload,priv);
           if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
           m.signature=sig.toString('base64');m.signatureAlgorithm='ed25519';
+          fs.writeFileSync('ota-public-key.pem',pub.export({type:'spki',format:'pem'}));
           fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n');
           JS
-          sha256sum *.zip manifest.staging.json > SHA256SUMS.txt
+          sha256sum *.zip manifest.staging.json ota-public-key.pem > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: signed-web-ota-staging-7.0.20
