@@ -24,13 +24,13 @@ jobs:
           SOURCE_READER: ${{ secrets.AISTUDIO_ARTIFACT_READ_PAT }}
           SOURCE_REPO: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
           PUBLIC_TOKEN: ${{ github.token }}
-          PUBLISH_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
+          STAGING_PUBLISH_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
         run: |
           set -euo pipefail
           echo 'ready=false' >> "$GITHUB_OUTPUT"
-          if [ "$PUBLISH_ENABLED" != true ]; then
-            echo '::notice::Staging publication disabled by repository owner.'
-            exit 0
+          if [ "$STAGING_PUBLISH_ENABLED" != false ]; then
+            echo '::error::This isolated validation requires staging publication to remain paused.'
+            exit 1
           fi
           if [ -z "$SOURCE_READER" ]; then
             echo '::warning::Configure AISTUDIO_ARTIFACT_READ_PAT with read-only Actions and Contents access to LAZCAKONGYM-AISTUDIO-SYNC.'
@@ -203,7 +203,7 @@ jobs:
           retention-days: 7
   verify_signature:
     needs: validate
-    if: needs.validate.outputs.ready == 'true' && github.ref == 'refs/heads/ci/verify-web-ota-7.0.20' && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true'
+    if: needs.validate.outputs.ready == 'true' && github.ref == 'refs/heads/ci/verify-web-ota-7.0.20' && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -233,9 +233,11 @@ jobs:
           const priv=crypto.createPrivateKey(clean(process.env.OTA_MANIFEST_PRIVATE_KEY_PEM));
           const pub=crypto.createPublicKey(clean(process.env.OTA_MANIFEST_PUBLIC_KEY_PEM));
           if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('Existing Ed25519 pair required');
-          // Revoke the previously exposed OTA signing key; never publish with it again.
+          // Reject both compromised public-key fingerprints before signing.
           if (pub.export({type:'spki',format:'der'}).equals(Buffer.from('MCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=','base64'))) throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
-          if(crypto.createHash('sha256').update(pub.export({type:'spki',format:'der'})).digest('hex')!=='603d08a67bcf2efdf4f3207b6064d12ce9e787edf5cf92fd994bcd094174cd7e') throw Error('AI_STUDIO_FINGERPRINT_MISMATCH');
+          const fingerprint=crypto.createHash('sha256').update(pub.export({type:'spki',format:'der'})).digest('hex');
+          if(fingerprint==='603d08a67bcf2efdf4f3207b6064d12ce9e787edf5cf92fd994bcd094174cd7e') throw Error('EXPOSED_KEY_STILL_ACTIVE');
+          if(fingerprint!=='12cfccb5e41accd3819cc39c99e7adde561da743b4b53949f85f0b5d9686452e') throw Error('ROTATED_FINGERPRINT_MISMATCH');
           const payload=Buffer.from([m.version,m.buildId,m.channel,m.url,m.checksum,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
           const sig=crypto.sign(null,payload,priv);
           if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
