@@ -339,6 +339,8 @@ jobs:
             const privateKey = require('node:crypto').createPrivateKey(clean(key));
             const publicKey = require('node:crypto').createPublicKey(clean(pub));
             if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') throw Error('Wrong signature algorithm');
+            // Revoke the previously exposed OTA signing key; never publish with it again.
+            if (publicKey.export({type:'spki',format:'der'}).equals(Buffer.from('MCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=','base64'))) throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
             const payload = Buffer.from([m.version,m.buildId,m.channel,m.url,digest,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
             const signature = sign(null,payload,privateKey);
             if (!verify(null,payload,publicKey,signature)) throw Error('Ed25519 verification failed');

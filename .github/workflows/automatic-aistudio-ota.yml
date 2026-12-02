@@ -235,6 +235,8 @@ jobs:
           const priv=crypto.createPrivateKey(clean(process.env.OTA_MANIFEST_PRIVATE_KEY_PEM));
           const pub=crypto.createPublicKey(clean(process.env.OTA_MANIFEST_PUBLIC_KEY_PEM));
           if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('Existing Ed25519 pair required');
+          // Revoke the previously exposed OTA signing key; never publish with it again.
+          if (pub.export({type:'spki',format:'der'}).equals(Buffer.from('MCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=','base64'))) throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
           const payload=Buffer.from([m.version,m.buildId,m.channel,m.url,m.checksum,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
           const sig=crypto.sign(null,payload,priv);
           if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
