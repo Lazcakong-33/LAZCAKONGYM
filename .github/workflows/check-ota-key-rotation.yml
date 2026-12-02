@@ -27,12 +27,11 @@ jobs:
             if(!crypto.verify(null,challenge,pub,crypto.sign(null,challenge,priv)))throw Error('KEY_PAIR_MISMATCH');
             const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
             const der=pub.export({type:'spki',format:'der'});
-            const pem=pub.export({type:'spki',format:'pem'});
-            const fingerprints=[hash(der),hash(pem),hash(pem.trim()),hash(parse(process.env.PUBLIC_PEM))];
-            console.log('Active public key SHA256 (SPKI DER): '+fingerprints[0]);
+            const fingerprint=hash(der);
+            console.log('Active public key SHA256 (SPKI DER): '+fingerprint);
             console.log('Old public key SHA256 (SPKI DER): '+hash(old.export({type:'spki',format:'der'})));
             if(der.equals(old.export({type:'spki',format:'der'})))throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
-            if(!fingerprints.includes('87d431e1901b7c79cf75e11ce353d3782ffbba010c518ca4e1fdb636525e94ef'))throw Error('AI_STUDIO_FINGERPRINT_MISMATCH');
+            if(fingerprint!=='603d08a67bcf2efdf4f3207b6064d12ce9e787edf5cf92fd994bcd094174cd7e')throw Error('AI_STUDIO_FINGERPRINT_MISMATCH');
             console.log('AI Studio fingerprint matches active public key.');
             console.log('New Ed25519 pair verified; differs from exposed public key. No release published.');
           } catch(e) {
