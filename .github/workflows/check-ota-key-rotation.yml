@@ -1,0 +1,35 @@
+name: Verify OTA signing key rotation (no publication)
+on:
+  push:
+    branches: [security/verify-ota-key-rotation]
+    paths: ['.github/workflows/check-ota-key-rotation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify active pair differs from exposed public key
+        env:
+          PRIVATE_PEM: ${{ secrets.OTA_MANIFEST_PRIVATE_KEY_PEM }}
+          PUBLIC_PEM: ${{ secrets.OTA_MANIFEST_PUBLIC_KEY_PEM }}
+        run: |
+          node - <<'JS'
+          const crypto=require('node:crypto');
+          const parse=s=>(s||'').replace(/\\n/g,'\n');
+          try {
+            const priv=crypto.createPrivateKey(parse(process.env.PRIVATE_PEM));
+            const pub=crypto.createPublicKey(parse(process.env.PUBLIC_PEM));
+            const old=crypto.createPublicKey('-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=\n-----END PUBLIC KEY-----');
+            if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('INVALID_KEY_TYPE');
+            const challenge=Buffer.from('LAZCAKONG OTA rotation verification only');
+            if(!crypto.verify(null,challenge,pub,crypto.sign(null,challenge,priv)))throw Error('KEY_PAIR_MISMATCH');
+            if(pub.export({type:'spki',format:'der'}).equals(old.export({type:'spki',format:'der'})))throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
+            console.log('New Ed25519 pair verified; differs from exposed public key. No release published.');
+          } catch(e) {
+            const allowed=['INVALID_KEY_TYPE','KEY_PAIR_MISMATCH','OLD_EXPOSED_KEY_STILL_ACTIVE'];
+            console.error('::error::'+(allowed.includes(e.message)?e.message:'KEYS_MISSING_OR_INVALID'));
+            process.exitCode=1;
+          }
+          JS
