@@ -1,10 +1,8 @@
-name: Automatic verified AI Studio OTA staging
+name: Verify and sign isolated web OTA candidate
 on:
   push:
-    branches: [main, ci/automatic-ota-artifact-bridge]
+    branches: [ci/verify-web-ota-7.0.20]
     paths: ['.github/workflows/automatic-aistudio-ota.yml']
-  schedule:
-    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,7 +18,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       source_sha: ${{ steps.plan.outputs.source_sha }}
     steps:
-      - name: Find the newest tested private main candidate
+      - name: Find the tested private web candidate
         id: plan
         env:
           SOURCE_READER: ${{ secrets.AISTUDIO_ARTIFACT_READ_PAT }}
@@ -40,8 +38,8 @@ jobs:
           fi
           GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp > /tmp/public-releases.json
           GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > /tmp/public-tags.txt
-          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/commits/main" --jq .sha > /tmp/source-head
-          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/private-staging-ota.yml/runs?branch=main&per_page=15" > /tmp/source-runs.json
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/commits/ci%2Fota-web-7.0.20" --jq .sha > /tmp/source-head
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/private-staging-ota.yml/runs?branch=ci%2Fota-web-7.0.20&per_page=15" > /tmp/source-runs.json
           python3 - <<'PY'
           import json, pathlib, re, os
           from pathlib import Path
@@ -55,13 +53,13 @@ jobs:
               baseline='705261fac502dad54e789a215a0c604a6c2840dd'
           else: raise SystemExit('Latest staging release has no verified source baseline; review before continuing')
           head=Path('/tmp/source-head').read_text().strip()
-          assert re.fullmatch(r'[0-9a-f]{40}',head)
+          assert head == '29de0674c686b29668e0c9727a9d2aaf78c3f389'
           Path('/tmp/bridge-baseline').write_text(baseline)
           if head==baseline:
               print('No unpublished source commit.')
               raise SystemExit(0)
           runs=json.loads(Path('/tmp/source-runs.json').read_text())['workflow_runs']
-          candidates=[r for r in runs if r.get('head_sha')==head and r.get('head_branch')=='main' and r.get('event') in {'push','workflow_dispatch','schedule'}]
+          candidates=[r for r in runs if r.get('head_sha')==head and r.get('head_branch')=='ci/ota-web-7.0.20' and r.get('event') in {'push','workflow_dispatch','schedule'}]
           if not candidates:
               print('Current main commit has no candidate workflow run yet.')
               raise SystemExit(0)
@@ -203,13 +201,13 @@ jobs:
           path: verified/
           if-no-files-found: error
           retention-days: 7
-  publish:
+  verify_signature:
     needs: validate
-    if: needs.validate.outputs.ready == 'true' && github.ref == 'refs/heads/main' && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true'
+    if: needs.validate.outputs.ready == 'true' && github.ref == 'refs/heads/ci/verify-web-ota-7.0.20' && vars.LAZCAKONG_STAGING_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -237,6 +235,7 @@ jobs:
           if(priv.asymmetricKeyType!=='ed25519'||pub.asymmetricKeyType!=='ed25519')throw Error('Existing Ed25519 pair required');
           // Revoke the previously exposed OTA signing key; never publish with it again.
           if (pub.export({type:'spki',format:'der'}).equals(Buffer.from('MCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=','base64'))) throw Error('OLD_EXPOSED_KEY_STILL_ACTIVE');
+          if(crypto.createHash('sha256').update(pub.export({type:'spki',format:'der'})).digest('hex')!=='603d08a67bcf2efdf4f3207b6064d12ce9e787edf5cf92fd994bcd094174cd7e') throw Error('AI_STUDIO_FINGERPRINT_MISMATCH');
           const payload=Buffer.from([m.version,m.buildId,m.channel,m.url,m.checksum,m.contentsPolicy,m.minNativeVersionCode,m.capacitorMajor,'0',m.urgency].join('|'));
           const sig=crypto.sign(null,payload,priv);
           if(!crypto.verify(null,payload,pub,sig))throw Error('Signature mismatch');
@@ -244,35 +243,8 @@ jobs:
           fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n');
           JS
           sha256sum *.zip manifest.staging.json > SHA256SUMS.txt
-      - name: Publish immutable staging prerelease and verify HTTPS bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          cd verified
-          tag="ota-staging-v$VERSION"
-          zip="lazcakongym-ota-$VERSION.zip"
-          sha256sum -c SHA256SUMS.txt
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo '::notice::Version already published. No overwrite.'
-            exit 0
-          fi
-          gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > /tmp/recheck-tags
-          VERSION="$VERSION" python3 - <<'PY'
-          import re,os
-          versions=[int(m.group(1)) for t in open('/tmp/recheck-tags') if (m:=re.fullmatch(r'(?:ota-(?:staging|production)-)?v?7\.0\.(\d+)',t.strip()))]
-          assert int(os.environ['VERSION'].split('.')[-1])>max([19]+versions)
-          PY
-          printf '%s\n\n<!-- LAZCAKONG_SOURCE_COMMIT:%s -->\n<!-- LAZCAKONG_STAGING_MANIFEST_BASE64:%s -->\n' "$(jq -r .releaseNotes manifest.staging.json)" "$SOURCE_SHA" "$(base64 -w0 manifest.staging.json)" > notes.txt
-          gh release create "$tag" "$zip" manifest.staging.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "LAZCAKONG GYM Staging OTA v$VERSION (${SOURCE_SHA:0:7})" --notes-file notes.txt --prerelease --latest=false
-          mkdir downloaded
-          for asset in "$zip" manifest.staging.json SHA256SUMS.txt; do
-            if ! curl -fsSL --retry 3 --max-time 60 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset" -o "downloaded/$asset" || ! cmp -s "$asset" "downloaded/$asset"; then
-              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
-              exit 1
-            fi
-          done
-          (cd downloaded && sha256sum -c SHA256SUMS.txt)
-          echo 'Signed staging release ready for administrator authorization.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-web-ota-staging-7.0.20
+          path: verified
+          if-no-files-found: error
