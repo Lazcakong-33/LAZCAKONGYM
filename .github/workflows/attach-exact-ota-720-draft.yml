@@ -1,0 +1,71 @@
+name: Prepare verified 7.0.20 draft assets
+on:
+  push:
+    branches: ['prep/attach-exact-ota-720']
+    paths: ['.github/workflows/attach-exact-ota-720-draft.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: attach-exact-ota-720-draft
+  cancel-in-progress: false
+jobs:
+  attach:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch the existing Actions artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: Lazcakong-33/LAZCAKONGYM
+          run-id: 46990386303
+          artifact-ids: 15665430355
+          path: /tmp/verified-ota-720
+      - name: Verify signature, pinned key, and exact ZIP
+        working-directory: /tmp/verified-ota-720
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sha256sum lazcakongym-ota-7.0.20.zip | cut -d' ' -f1)" = 374fb1283f3060f21d2da83015c87cf4b547b15f57fac791b960d49d6ab4559d
+          test "$(openssl pkey -pubin -in ota-public-key.pem -outform DER | sha256sum | cut -d' ' -f1)" = 12cfccb5e41accd3819cc39c99e7adde561da743b4b53949f85f0b5d9686452e
+          sha256sum -c SHA256SUMS.txt
+          unzip -tq lazcakongym-ota-7.0.20.zip
+          python3 - <<'PY'
+          import base64,json,pathlib
+          m=json.loads(pathlib.Path('manifest.staging.json').read_bytes())
+          assert (m['version'],m['channel'],m['minNativeVersionCode'],m['capacitorMajor'],m['requiresApkUpdate'],m['contentsPolicy'])==('7.0.20','staging',70000,8,False,'web_assets_only')
+          assert m['url']=='https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.20/lazcakongym-ota-7.0.20.zip'
+          assert m['checksum']=='374fb1283f3060f21d2da83015c87cf4b547b15f57fac791b960d49d6ab4559d'
+          fields=[m[k] for k in ('version','buildId','channel','url','checksum','contentsPolicy','minNativeVersionCode','capacitorMajor')]+['0',m['urgency']]
+          pathlib.Path('/tmp/ota720.payload').write_bytes('|'.join(map(str,fields)).encode())
+          pathlib.Path('/tmp/ota720.signature').write_bytes(base64.b64decode(m['signature'],validate=True))
+          PY
+          openssl pkeyutl -verify -pubin -inkey ota-public-key.pem -rawin -in /tmp/ota720.payload -sigfile /tmp/ota720.signature
+      - name: Attach files only to the existing unpublished draft
+        working-directory: /tmp/verified-ota-720
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp | jq '[.[][] | select(.draft and .prerelease and (.published_at==null) and .tag_name=="ota-staging-v7.0.20" and .name=="LAZCAKONG GYM 7.0.20 - Staging")]')
+          test "$(jq length <<<"$matches")" = 1
+          id=$(jq -r '.[0].id' <<<"$matches")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          for f in lazcakongym-ota-7.0.20.zip manifest.staging.json SHA256SUMS.txt ota-public-key.pem; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id")
+            jq -e '.draft and .prerelease and (.published_at==null) and .tag_name=="ota-staging-v7.0.20"' <<<"$state" >/dev/null
+            if jq -e --arg f "$f" '.assets | any(.name==$f)' <<<"$state" >/dev/null; then
+              hash=$(sha256sum "$f" | cut -d' ' -f1)
+              jq -e --arg f "$f" --arg h "sha256:$hash" '.assets | any(.name==$f and .digest==$h)' <<<"$state" >/dev/null
+            else
+              curl --fail-with-body --silent --show-error --max-time 35 \
+                -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+                --data-binary "@$f" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$f" \
+                | jq -e --arg f "$f" '.name==$f and .state=="uploaded"' >/dev/null
+            fi
+          done
+          state=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id")
+          jq -e '.draft and .prerelease and (.published_at==null) and (.assets|length==4)' <<<"$state" >/dev/null
+          echo 'Four verified assets attached. Release remains unpublished.'
