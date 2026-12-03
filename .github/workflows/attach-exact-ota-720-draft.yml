@@ -49,13 +49,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp | jq '[.[][] | select(.draft and .prerelease and (.published_at==null) and .tag_name=="ota-staging-v7.0.20" and .name=="LAZCAKONG GYM 7.0.20 - Staging")]')
-          test "$(jq length <<<"$matches")" = 1
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp | jq '[.[][] | select(.draft and .prerelease and (.published_at==null) and .name=="LAZCAKONG GYM 7.0.20 - Staging" and (.tag_name=="ota-staging-v7.0.20" or (.html_url|endswith("/untagged-ab497ec44cffaebfe8ae"))))]')
+          test "$(jq length <<<"$matches")" = 1 || { echo 'Expected draft not visible to the runner or not uniquely matched.'; exit 1; }
           id=$(jq -r '.[0].id' <<<"$matches")
           [[ "$id" =~ ^[0-9]+$ ]]
           for f in lazcakongym-ota-7.0.20.zip manifest.staging.json SHA256SUMS.txt ota-public-key.pem; do
             state=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id")
-            jq -e '.draft and .prerelease and (.published_at==null) and .tag_name=="ota-staging-v7.0.20"' <<<"$state" >/dev/null
+            jq -e '.draft and .prerelease and (.published_at==null) and .name=="LAZCAKONG GYM 7.0.20 - Staging" and (.tag_name=="ota-staging-v7.0.20" or (.html_url|endswith("/untagged-ab497ec44cffaebfe8ae")))' <<<"$state" >/dev/null
             if jq -e --arg f "$f" '.assets | any(.name==$f)' <<<"$state" >/dev/null; then
               hash=$(sha256sum "$f" | cut -d' ' -f1)
               jq -e --arg f "$f" --arg h "sha256:$hash" '.assets | any(.name==$f and .digest==$h)' <<<"$state" >/dev/null
