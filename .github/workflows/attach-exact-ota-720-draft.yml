@@ -20,7 +20,7 @@ jobs:
           github-token: ${{ github.token }}
           repository: Lazcakong-33/LAZCAKONGYM
           run-id: 46990386303
-          artifact-ids: 15665430355
+          name: signed-web-ota-staging-7.0.20
           path: /tmp/verified-ota-720
       - name: Verify signature, pinned key, and exact ZIP
         working-directory: /tmp/verified-ota-720
