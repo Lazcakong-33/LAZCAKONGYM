@@ -1,0 +1,86 @@
+name: OTA 7.0.20 isolated transition acceptance
+on:
+  push:
+    branches: [ci/ota-720-safe-transition]
+    paths: ['.github/workflows/ota-720-safe-transition.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify-transition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retrieve exact existing signed artifact (no build or publication)
+        run: |
+          set -euo pipefail
+          gh api repos/Lazcakong-33/LAZCAKONGYM/actions/artifacts/15665430355/zip > signed.zip
+          echo '7b1c1430ef1c9926440dea51326c506ecf02693f4bd0d12ebb08497603540782  signed.zip' | sha256sum -c -
+          unzip -q signed.zip -d pinned
+      - name: Exercise proposed transition rules with real signed bytes, offline
+        run: |
+          set -euo pipefail
+          node --input-type=commonjs <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const sha = x => crypto.createHash('sha256').update(x).digest('hex');
+          const allowed = '12cfccb5e41accd3819cc39c99e7adde561da743b4b53949f85f0b5d9686452e';
+          const revoked = new Set([
+            '87d431e1901b7c79cf75e11ce353d3782ffbba010c518ca4e1fdb636525e94ef',
+            '603d08a67bcf2efdf4f3207b6064d12ce9e787edf5cf92fd994bcd094174cd7e'
+          ]);
+          const m = JSON.parse(fs.readFileSync('pinned/manifest.staging.json','utf8'));
+          const pub = fs.readFileSync('pinned/ota-public-key.pem');
+          const zip = fs.readFileSync('pinned/lazcakongym-ota-7.0.20.zip');
+          const keyInfo = raw => {
+            const key = raw?.type === 'public' ? raw : crypto.createPublicKey(raw);
+            return {key, fingerprint: sha(key.export({type:'spki',format:'der'}))};
+          };
+          const old = [
+            'MCowBQYDK2VwAyEA4q8E4+2NDopNlERYMpt0S8IBwlsJvKvVJ4uIYDCWLFk=',
+            'MCowBQYDK2VwAyEAjB336aNAcjOwPa5qjudlwHrKA3d7EatIbYuIXmKss+U='
+          ].map(b64 => crypto.createPublicKey({key:Buffer.from(b64,'base64'),type:'spki',format:'der'}));
+          assert.deepEqual(new Set(old.map(k => keyInfo(k).fingerprint)),revoked);
+          assert.equal(keyInfo(pub).fingerprint,allowed);
+          assert.equal(sha(zip),'374fb1283f3060f21d2da83015c87cf4b547b15f57fac791b960d49d6ab4559d');
+          const canonical = x => Buffer.from([x.version,x.buildId,x.channel,x.url,x.checksum,x.contentsPolicy,x.minNativeVersionCode,x.capacitorMajor,x.requiresApkUpdate?'1':'0',x.urgency].join('|'));
+          const expectedUrl = 'https://github.com/Lazcakong-33/LAZCAKONGYM/releases/download/ota-staging-v7.0.20/lazcakongym-ota-7.0.20.zip';
+          function guard(x, publicKey, bytes, native=70000) {
+            if (!publicKey) return 'missing_key';
+            try {
+              const {key,fingerprint} = keyInfo(publicKey);
+              if (revoked.has(fingerprint)) return 'revoked_key';
+              if (key.asymmetricKeyType !== 'ed25519' || fingerprint !== allowed) return 'untrusted_key';
+              if (x.version !== '7.0.20' || x.channel !== 'staging' || x.url !== expectedUrl ||
+                  x.contentsPolicy !== 'web_assets_only' || x.requiresApkUpdate !== false ||
+                  x.capacitorMajor !== 8 || !Number.isSafeInteger(x.minNativeVersionCode) ||
+                  x.minNativeVersionCode !== 70000 || native < x.minNativeVersionCode) return 'incompatible';
+              if (x.signatureAlgorithm !== 'ed25519' || !x.signature ||
+                  !crypto.verify(null,canonical(x),key,Buffer.from(x.signature,'base64'))) return 'invalid_signature';
+              if (!bytes || sha(bytes) !== x.checksum) return 'invalid_zip';
+              return 'ok';
+            } catch { return 'invalid'; }
+          }
+          assert.equal(guard(m,pub,zip),'ok');
+          for (const k of old) assert.equal(guard(m,k,zip),'revoked_key');
+          assert.equal(guard(m,undefined,zip),'missing_key');
+          assert.equal(guard(m,crypto.generateKeyPairSync('ed25519').publicKey,zip),'untrusted_key');
+          assert.equal(guard({...m,signature:undefined},pub,zip),'invalid_signature');
+          assert.equal(guard({...m,checksum:'0'.repeat(64)},pub,zip),'invalid_signature');
+          assert.equal(guard(m,pub,Buffer.concat([zip,Buffer.from([0])])),'invalid_zip');
+          assert.equal(guard(m,pub,zip,69999),'incompatible');
+          assert.equal(guard({...m,channel:'production'},pub,zip),'incompatible');
+          assert.equal(guard({...m,channel:'development'},pub,zip),'incompatible');
+          // Model admin handoff on a disposable simulated device, not a deployed route.
+          const installed = Object.freeze({bundle:'7.0.19',workouts:42});
+          const pending = guard(m,pub,zip)==='ok' ? {version:m.version, action:'AUTORIZAR'} : null;
+          const offer = authorized => authorized && pending ? {updateAvailable:true,manifest:m} : {updateAvailable:false,manifest:null};
+          assert.equal(pending.action,'AUTORIZAR');
+          assert.deepEqual(offer(false),{updateAvailable:false,manifest:null});
+          assert.equal(offer(true).manifest.version,'7.0.20');
+          assert.deepEqual(installed,{bundle:'7.0.19',workouts:42});
+          console.log('PASS: exact signed artifact, both compromised keys, native compatibility, and separate simulated authorization. No live deploy or publish.');
+          JS
