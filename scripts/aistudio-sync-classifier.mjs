@@ -34,9 +34,17 @@ const SENSITIVE_BLOCKED_PATTERNS = [
   /\.keystore$/i,
   /\.jks$/i,
   /\.p12$/i,
+  /\.pfx$/i,
   /\.pem$/i,
+  /\.key$/i,
   /(^|\/)google-services\.json$/i,
   /service-?account.*\.json$/i,
+  /(^|\/)serviceAccountKey\.json$/i,
+  /(^|\/)credentials[^/]*\.json$/i,
+  /(^|\/)public\/assets\/aistudio(\/|$)/i,
+  /(^|\/)assets\/aistudio(\/|$)/i,
+  /(^|\/)(?:screenshot|screen_shot|captura)[_-][^/]+\.(?:png|jpe?g|webp|gif|bmp)$/i,
+  /(^|\/)(?:lazcakong_correccion_[^/]+|[^/]+_base64_[a-f0-9]+)\.txt$/i,
   /\.zip$/i,
   /(^|\/)dist\//i,
   /(^|\/)dist-ota\//i,
@@ -92,7 +100,81 @@ export function classifySyncFile(rawPath) {
   return 'web_ota';
 }
 
-export function classifyChangedFileList(filePaths) {
+const RELATIVE_IMPORT_REGEX =
+  /(?:from\s+['"](\.[^'"]+)['"]|import\s*\(\s*['"](\.[^'"]+)['"]\s*\)|import\s+['"](\.[^'"]+)['"])/g;
+
+const CANDIDATE_EXTENSIONS = [
+  '',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.json',
+  '.css',
+  '/index.ts',
+  '/index.tsx',
+  '/index.js',
+];
+
+/**
+ * Resolves transitive relative imports for all `web_ota` files inside `sourceRoot`
+ * so that no imported module (such as `src/utils/coachLocalFallback.ts`,
+ * `src/data/neckExerciseAdditions.ts`, `src/utils/neckMovementSpec.ts`, or
+ * `src/utils/stagingReleaseDiscovery.ts`) is ever left behind when syncing to the public repo.
+ */
+export function resolveTransitiveWebOtaDependencies(webOtaPaths = [], sourceRoot = process.cwd()) {
+  const rootDir = path.resolve(sourceRoot || process.cwd());
+  const resolvedSet = new Set((webOtaPaths || []).map((p) => normalizeRepoPath(p)).filter(Boolean));
+  const queue = [...resolvedSet];
+
+  while (queue.length > 0) {
+    const currentRel = queue.shift();
+    if (!currentRel || !/\.(?:ts|tsx|js|jsx|mjs)$/i.test(currentRel)) continue;
+
+    const fullFile = path.join(rootDir, currentRel);
+    if (!fs.existsSync(fullFile) || !fs.statSync(fullFile).isFile()) continue;
+
+    let content = '';
+    try {
+      content = fs.readFileSync(fullFile, 'utf8');
+    } catch {
+      continue;
+    }
+
+    const baseDir = path.posix.dirname(currentRel);
+    RELATIVE_IMPORT_REGEX.lastIndex = 0;
+    let match;
+    while ((match = RELATIVE_IMPORT_REGEX.exec(content)) !== null) {
+      const rawImport = (match[1] || match[2] || match[3] || '').trim();
+      if (!rawImport.startsWith('.')) continue;
+
+      const joinedPosix = normalizeRepoPath(path.posix.join(baseDir, rawImport));
+      const withoutExt = joinedPosix.replace(/\.(?:ts|tsx|js|jsx|mjs)$/i, '');
+
+      for (const ext of CANDIDATE_EXTENSIONS) {
+        const candidateRel = ext
+          ? `${ext.startsWith('/') ? joinedPosix : withoutExt}${ext}`
+          : joinedPosix;
+        const normCandidate = normalizeRepoPath(candidateRel);
+        if (!normCandidate || resolvedSet.has(normCandidate)) continue;
+        if (isSensitiveOrExcludedSyncPath(normCandidate)) continue;
+        if (classifySyncFile(normCandidate) !== 'web_ota') continue;
+
+        const candidateAbs = path.join(rootDir, normCandidate);
+        if (fs.existsSync(candidateAbs) && fs.statSync(candidateAbs).isFile()) {
+          resolvedSet.add(normCandidate);
+          queue.push(normCandidate);
+          break;
+        }
+      }
+    }
+  }
+
+  return Array.from(resolvedSet).sort();
+}
+
+export function classifyChangedFileList(filePaths, options = {}) {
   const buckets = {
     web_ota: [],
     android_native: [],
@@ -118,6 +200,20 @@ export function classifyChangedFileList(filePaths) {
     buckets[cat].push(norm);
   }
 
+  const directWebOtaSet = new Set(buckets.web_ota);
+  let transitiveDependenciesAdded = [];
+  const shouldResolveTransitive =
+    Boolean(options?.sourceRoot) || options?.resolveDependencies === true;
+
+  if (buckets.web_ota.length > 0 && shouldResolveTransitive) {
+    const expanded = resolveTransitiveWebOtaDependencies(
+      buckets.web_ota,
+      options?.sourceRoot || process.cwd()
+    );
+    transitiveDependenciesAdded = expanded.filter((p) => !directWebOtaSet.has(p));
+    buckets.web_ota = expanded;
+  }
+
   for (const key of Object.keys(buckets)) {
     buckets[key].sort();
   }
@@ -135,6 +231,7 @@ export function classifyChangedFileList(filePaths) {
     nativeBlocksWebOta: false, // Architectural guarantee: native changes stay separated and NEVER block independent web OTA
     hasPendingNative,
     hasPendingNonOta,
+    transitiveDependenciesAdded,
     counts: {
       web_ota: buckets.web_ota.length,
       android_native: buckets.android_native.length,
@@ -167,8 +264,8 @@ export function computeNextImmutableOtaVersion(existingTagsOrVersions = [], floo
     }
   }
   let nextPatch = maxPatch + 1;
-  if (nextPatch === 20) {
-    nextPatch = 21;
+  while (nextPatch === 20 || nextPatch === 21) {
+    nextPatch += 1;
   }
   return {
     version: `7.0.${nextPatch}`,
@@ -182,6 +279,7 @@ function parseCliArgs(argv) {
   const opts = {
     files: [],
     filesFrom: '',
+    sourceRoot: process.cwd(),
     json: false,
     webPathsOut: '',
     nextVersionFromTags: '',
@@ -194,6 +292,8 @@ function parseCliArgs(argv) {
       opts.files.push(...argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (token === '--files-from' && argv[i + 1]) {
       opts.filesFrom = argv[++i];
+    } else if (token === '--source-root' && argv[i + 1]) {
+      opts.sourceRoot = argv[++i];
     } else if (token === '--web-paths-out' && argv[i + 1]) {
       opts.webPathsOut = argv[++i];
     } else if (token === '--next-version-from-tags' && argv[i + 1]) {
@@ -231,7 +331,10 @@ function runCli() {
     allFiles.push(...lines);
   }
 
-  const report = classifyChangedFileList(allFiles);
+  const report = classifyChangedFileList(allFiles, {
+    sourceRoot: opts.sourceRoot,
+    resolveDependencies: Boolean(opts.sourceRoot || opts.webPathsOut),
+  });
   if (opts.webPathsOut) {
     fs.mkdirSync(path.dirname(path.resolve(opts.webPathsOut)), { recursive: true });
     fs.writeFileSync(opts.webPathsOut, `${report.buckets.web_ota.join('\n')}\n`, 'utf8');

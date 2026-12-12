@@ -173,7 +173,9 @@ jobs:
           ]
           if version == '7.0.20':
               raise SystemExit('Version 7.0.20 is permanently cancelled; refusing to publish.')
-          min_required_patch = max([19] + patches)
+          if version == '7.0.21':
+              raise SystemExit('Version 7.0.21 is permanently cancelled (tainted diagnostic assets); refusing to publish.')
+          min_required_patch = max([21] + patches)
           if int(version.split('.')[-1]) <= min_required_patch:
               raise SystemExit(f'Candidate version {version} <= max published patch 7.0.{min_required_patch}; rebuild with next version.')
           if int(item.get('size_in_bytes', 0)) > 100_000_000:
@@ -232,6 +234,15 @@ jobs:
 
           out = Path('verified') / zipname
           out.write_bytes(bundle)
+          forbidden = [
+              re.compile(r'(^|/)(?:public/)?assets/aistudio(/|$)', re.I),
+              re.compile(r'(^|/)(?:screenshot|screen_shot|captura)[_-][^/]*\.(?:png|jpe?g|webp|gif|bmp)$', re.I),
+              re.compile(r'(^|/)(?:lazcakong_correccion_[^/]+|[^/]+_base64_[a-f0-9]+)\.txt$', re.I),
+              re.compile(r'(^|/)\.env(?:\..+)?$', re.I),
+              re.compile(r'\.(?:pem|key|p12|pfx|jks|keystore)$', re.I),
+              re.compile(r'(^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$', re.I),
+              re.compile(r'(^|/)(?:google-services|serviceaccountkey|service-?account[^/]*|firebase-adminsdk[^/]*|credentials[^/]*|secrets[^/]*)\.json$', re.I),
+          ]
           with zipfile.ZipFile(out) as z:
               entries = z.infolist()
               assert len(entries) <= 15000 and sum(i.file_size for i in entries) <= 250_000_000
@@ -240,11 +251,13 @@ jobs:
               for i in entries:
                   if i.is_dir():
                       continue
+                  for rx in forbidden:
+                      assert not rx.search(i.filename), f'Forbidden OTA ZIP entry detected before signing: {i.filename}'
                   p = pathlib.PurePosixPath(i.filename)
                   assert not p.is_absolute() and '..' not in p.parts and not any(x.startswith('.') for x in p.parts)
                   assert '\\' not in i.filename and not stat.S_ISLNK(i.external_attr >> 16)
                   assert p.suffix.lower() in {
-                      '.html', '.css', '.js', '.json', '.webmanifest', '.txt', '.png', '.gif', '.ico',
+                      '.html', '.css', '.js', '.mjs', '.json', '.webmanifest', '.txt', '.png', '.gif', '.ico',
                       '.jpg', '.svg', '.webp', '.woff', '.woff2', '.jpeg', '.mp4', '.webm', '.avif',
                       '.ogg', '.mp3', '.wav', '.ttf', '.otf'
                   }
@@ -313,6 +326,26 @@ jobs:
         run: |
           set -euo pipefail
           cd verified
+          python3 - <<'PY'
+          import os, re, zipfile
+          zpath = f"lazcakongym-ota-{os.environ['VERSION']}.zip"
+          forbidden = [
+              re.compile(r'(^|/)(?:public/)?assets/aistudio(/|$)', re.I),
+              re.compile(r'(^|/)(?:screenshot|screen_shot|captura)[_-][^/]*\.(?:png|jpe?g|webp|gif|bmp)$', re.I),
+              re.compile(r'(^|/)(?:lazcakong_correccion_[^/]+|[^/]+_base64_[a-f0-9]+)\.txt$', re.I),
+              re.compile(r'(^|/)\.env(?:\..+)?$', re.I),
+              re.compile(r'\.(?:pem|key|p12|pfx|jks|keystore)$', re.I),
+              re.compile(r'(^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$', re.I),
+              re.compile(r'(^|/)(?:google-services|serviceaccountkey|service-?account[^/]*|firebase-adminsdk[^/]*|credentials[^/]*|secrets[^/]*)\.json$', re.I),
+          ]
+          with zipfile.ZipFile(zpath) as z:
+              assert z.testzip() is None and 'index.html' in z.namelist()
+              for name in z.namelist():
+                  if name.endswith('/'):
+                      continue
+                  for rx in forbidden:
+                      assert not rx.search(name), f'Pre-sign ZIP inventory check blocked forbidden entry: {name}'
+          PY
           node - <<'JS'
           const fs = require('node:fs');
           const crypto = require('node:crypto');

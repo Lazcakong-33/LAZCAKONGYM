@@ -146,6 +146,22 @@ function main() {
   };
 
   for (const file of filesToScan) {
+    // 0. Block AI Studio diagnostic directory & diagnostic screenshots from OTA sync
+    const isAiStudioDiagnostic =
+      /(^|\/)public\/assets\/aistudio(\/|$)/i.test(file.rel) ||
+      /(^|\/)assets\/aistudio(\/|$)/i.test(file.rel) ||
+      /(^|\/)(?:screenshot|screen_shot|captura)[_-][^/]+\.(?:png|jpe?g|webp|gif|bmp)$/i.test(file.rel) ||
+      /(^|\/)(?:lazcakong_correccion_[^/]+|[^/]+_base64_[a-f0-9]+)\.txt$/i.test(file.rel);
+
+    if (isAiStudioDiagnostic) {
+      if (args.changedFiles.length === 0) {
+        warnings.push(`Adjunto diagnóstico local excluido del build/OTA (no debe distribuirse): ${file.rel}`);
+      } else {
+        violations.push(`Adjunto diagnóstico prohibido en paquete OTA o sincronización: ${file.rel}`);
+      }
+      continue;
+    }
+
     classification[classifyFile(file.rel)].push(file.rel);
 
     // 1. Check forbidden committed files (keystores, .env, google-services.json, PEM)
@@ -187,6 +203,14 @@ function main() {
 
     if (/squash\s*match\s*girls/i.test(content)) {
       violations.push(`Referencia indebida a Squash Match Girls detectada en ${file.rel}`);
+    }
+
+    if (
+      (file.rel === 'index.html' || file.rel.startsWith('src/')) &&
+      !file.rel.includes('__tests__') &&
+      /assets\/aistudio\//i.test(content)
+    ) {
+      violations.push(`Referencia prohibida a assets/aistudio/ en código de runtime: ${file.rel}`);
     }
   }
 

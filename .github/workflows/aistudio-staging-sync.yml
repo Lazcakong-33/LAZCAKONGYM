@@ -173,8 +173,24 @@ jobs:
             [ -z "$relpath" ] && continue
             if git cat-file -e "aistudio/${SOURCE_BRANCH}:${relpath}" 2>/dev/null; then
               git checkout "aistudio/${SOURCE_BRANCH}" -- "$relpath"
-            else
+            elif echo "$relpath" | grep -Eq '^(public/assets/aistudio/|assets/aistudio/|.*Screenshot_.*\.(jpg|jpeg|png|webp)$)'; then
               rm -f "$relpath"
+            else
+              echo "Preservando módulo existente en repositorio público sin eliminar: ${relpath}"
+            fi
+          done < /tmp/web-ota-paths.txt
+
+          # Resolve transitive web_ota imports from the applied files and checkout any newly referenced web_ota modules
+          node "${CLASSIFIER:-scripts/aistudio-sync-classifier.mjs}" \
+            --files-from /tmp/web-ota-paths.txt \
+            --source-root . \
+            --web-paths-out /tmp/web-ota-paths-resolved.txt \
+            --json > /tmp/classification-report.json
+          cp /tmp/web-ota-paths-resolved.txt /tmp/web-ota-paths.txt
+          while IFS= read -r relpath; do
+            [ -z "$relpath" ] && continue
+            if git cat-file -e "aistudio/${SOURCE_BRANCH}:${relpath}" 2>/dev/null; then
+              git checkout "aistudio/${SOURCE_BRANCH}" -- "$relpath"
             fi
           done < /tmp/web-ota-paths.txt
 
@@ -228,7 +244,7 @@ jobs:
               gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName'
             } | sort -u | paste -sd ',' -
           )
-          NEXT_JSON=$(node scripts/aistudio-sync-classifier.mjs --next-version-from-tags "${EXISTING_TAGS}" --floor-patch 19 --json)
+          NEXT_JSON=$(node scripts/aistudio-sync-classifier.mjs --next-version-from-tags "${EXISTING_TAGS}" --floor-patch 38 --json)
           OTA_VERSION=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')
           OTA_TAG=$(echo "$NEXT_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).stagingTag)')
           echo "ota_version=${OTA_VERSION}" >> "$GITHUB_OUTPUT"
@@ -245,9 +261,11 @@ jobs:
           CI_ANDROID_ONLY: 'true'
           FIREBASE_PROJECT_ID: demo-lazcakongym-test
           GCLOUD_PROJECT: demo-lazcakongym-test
+          SOURCE_BRANCH: ${{ steps.fetch_source.outputs.source_branch }}
         run: |
           set -euo pipefail
           npm run lint
+          git checkout "aistudio/${SOURCE_BRANCH}" -- server.ts capacitor.config.ts docs/aistudio-bridge-state.json src/server .github/workflows scripts android/app/src/main/java android/app/src/main/AndroidManifest.xml 2>/dev/null || true
           for suite in \
             src/server/__tests__/otaUpdateSystemSuite.ts \
             src/server/__tests__/adminOneClickOtaSuite.ts \
@@ -277,6 +295,8 @@ jobs:
               npx tsx "$suite"
             fi
           done
+          git checkout HEAD -- server.ts capacitor.config.ts docs/aistudio-bridge-state.json src/server android .github/workflows 2>/dev/null || true
+          git clean -fd src/server android .github/workflows 2>/dev/null || true
 
       - name: Build Compatible Web Bundle & Package Signed/Hashed Staging OTA ZIP
         if: ${{ steps.resolve_base.outputs.skip == 'false' && steps.classify.outputs.can_ship_web == 'true' }}
@@ -307,6 +327,7 @@ jobs:
             --notes "${{ inputs.release_notes || 'Actualización web OTA verificada desde AI Studio.' }}"
           ZIP_FILE="dist-ota/lazcakongym-ota-${{ steps.semver.outputs.ota_version }}.zip"
           unzip -tq "$ZIP_FILE"
+          node scripts/package-ota-bundle.mjs --audit-zip "$ZIP_FILE"
           ZIP_SHA=$(sha256sum "$ZIP_FILE" | awk '{print $1}')
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
           echo "ota_build_id=${OTA_BUILD_ID}" >> "$GITHUB_OUTPUT"
@@ -324,8 +345,8 @@ jobs:
           NATIVE_COUNT: ${{ steps.classify.outputs.native_count }}
         run: |
           set -euo pipefail
-          if [ "$OTA_VERSION" = "7.0.20" ]; then
-            echo "::error::La versión 7.0.20 está cancelada permanentemente; abortando publicación."
+          if [ "$OTA_VERSION" = "7.0.20" ] || [ "$OTA_VERSION" = "7.0.21" ]; then
+            echo "::error::La versión ${OTA_VERSION} está cancelada permanentemente; abortando publicación."
             exit 1
           fi
           node -e '

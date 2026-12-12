@@ -1,0 +1,648 @@
+name: 'Android APK & OTA Bundle CI (LazcaKong Gym)'
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Tipo de APK a compilar (debug usa certificado original de la APK instalada; release requiere secrets de keystore release)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+      version_name:
+        description: 'VersionName nativo de la APK (ej. 7.1.0; debe coincidir con el nombre LAZCAKONGYM-7.1.0.apk)'
+        required: false
+        default: '7.1.0'
+        type: string
+      version_code:
+        description: 'VersionCode numérico nativo (ej. 70001; debe ser > 70000 para actualizar encima sin perder datos)'
+        required: false
+        default: '70001'
+        type: string
+      web_version:
+        description: 'Versión web embebida para continuidad OTA (ej. 7.0.47 para bloquear OTAs viejas <= 7.0.46 y permitir futuras 7.0.48+)'
+        required: false
+        default: '7.0.47'
+        type: string
+      generate_dev_ota_bundle:
+        description: 'Empaquetar también bundle ZIP OTA de desarrollo (DESACTIVADO por defecto para no generar ni distribuir OTA al compilar APK)'
+        required: false
+        default: false
+        type: boolean
+      use_aistudio_sync_source:
+        description: 'En Lazcakong-33/LAZCAKONGYM, compilar desde el último commit sincronizado de LAZCAKONGYM-AISTUDIO-SYNC'
+        required: false
+        default: true
+        type: boolean
+      source_ref:
+        description: 'Rama o commit SHA origen en LAZCAKONGYM-AISTUDIO-SYNC (main por defecto; permite recuperación nativa compilando commit anterior con versionCode 70002)'
+        required: false
+        default: 'main'
+        type: string
+  push:
+    branches: [ "main", "master", "dev", "ci/**", "migration/zero-cost", "release/7.0.0-ota" ]
+  pull_request:
+    branches: [ "main", "master", "dev", "ci/**" ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-web-ota-compatibility:
+    name: Verify Web OTA Compatibility (APK 7.0.0/7.1.0 Parity, Zero Native Secrets)
+    if: ${{ !(github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.ref == 'refs/heads/main' && github.event_name == 'push') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository (Local or Authorized AI Studio Single-Source)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
+          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.source_ref || 'main') || '' }}
+          token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript Lint Check
+        run: npm run lint
+
+      - name: Run Verification Suites
+        env:
+          CI_ANDROID_ONLY: 'true'
+          FIREBASE_PROJECT_ID: demo-lazcakongym-test
+          GCLOUD_PROJECT: demo-lazcakongym-test
+        run: |
+          set -euo pipefail
+          bash scripts/verify-android-web.sh
+          npx tsx src/server/__tests__/adminAccessRepairSuite.ts
+          npx tsx src/server/__tests__/bootSplashAndResumeSuite.ts
+          npx tsx src/server/__tests__/pwaStartupSessionSuite.ts
+          npx tsx src/server/__tests__/nativeGoogleAuthSuite.ts
+          npx tsx src/server/__tests__/nativeAndroidRestRepairSuite.ts
+          npx tsx src/server/__tests__/nativeCapacitorStage7aSuite.ts
+          npx tsx src/server/__tests__/offlineProductionReadinessSuite.ts
+          npx tsx src/server/__tests__/otaUpdateSystemSuite.ts
+          npx tsx src/server/__tests__/ota7020KeyTransitionSuite.ts
+          npx tsx src/server/__tests__/definitiveOtaAutomationSuite.ts
+          npx tsx src/server/__tests__/coachChatRecoverySuite.ts
+          npx tsx src/server/__tests__/coachRecommendationsAndDeloadSuite.ts
+          npx tsx src/server/__tests__/coachAudioPlaybackRepairSuite.ts
+          npx tsx src/server/__tests__/reportSystemAndOta7021Suite.ts
+
+      - name: Build Web Assets (Vite)
+        env:
+          VITE_API_BASE_URL: https://lazcakongym.ai.studio
+          VITE_GOOGLE_WEB_CLIENT_ID: 13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com
+          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || inputs.version_name || '' }}
+          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.47', inputs.version_code || '70001') || '' }}
+          VITE_OTA_CHANNEL: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'staging' || github.ref == 'refs/heads/ci/validar-voz-android' && 'staging' || github.event_name == 'workflow_dispatch' && 'staging' || 'development' }}
+          VITE_OTA_PRODUCTION_ENABLED: 'false'
+        run: npm run build
+
+  build-android-apk:
+    name: Build Signed Native Android APK (Original Certificate Enforced)
+    if: ${{ !(github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.ref == 'refs/heads/main' && github.event_name == 'push') }}
+    needs: verify-web-ota-compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Evaluate Android Signing Secrets & Upgrade Parameters
+        id: apk_gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+          VERSION_CODE_INPUT: ${{ inputs.version_code || '' }}
+          VERSION_NAME_INPUT: ${{ inputs.version_name || '' }}
+          WEB_VERSION_INPUT: ${{ inputs.web_version || '' }}
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          LAZCAKONG_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          LAZCAKONG_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          LAZCAKONG_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          LAZCAKONG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LAZCAKONG_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LAZCAKONG_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "${VERSION_CODE_INPUT}" ]; then
+              if ! [[ "${VERSION_CODE_INPUT}" =~ ^[0-9]+$ ]] || [ "${VERSION_CODE_INPUT}" -le 70000 ]; then
+                echo "::error::version_code (${VERSION_CODE_INPUT}) debe ser un entero estrictamente > 70000 para instalar encima de la APK existente conservando datos."
+                exit 1
+              fi
+            fi
+            if [ -n "${VERSION_NAME_INPUT}" ] && ! [[ "${VERSION_NAME_INPUT}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then
+              echo "::error::version_name (${VERSION_NAME_INPUT}) inválido."
+              exit 1
+            fi
+            if [ -n "${WEB_VERSION_INPUT}" ] && ! [[ "${WEB_VERSION_INPUT}" =~ ^7\.0\.[0-9]+$ ]]; then
+              echo "::warning::web_version (${WEB_VERSION_INPUT}) fuera de la serie 7.0.x; verificar continuidad OTA."
+            fi
+          fi
+
+          IS_RELEASE="false"
+          if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$BUILD_TYPE" = "release" ]; }; then
+            IS_RELEASE="true"
+          fi
+
+          HAS_DEBUG="false"
+          if [ -n "${ANDROID_DEBUG_KEYSTORE_BASE64:-}" ] && [ -n "${LAZCAKONG_DEBUG_KEYSTORE_PASSWORD:-}" ] && [ -n "${LAZCAKONG_DEBUG_KEY_ALIAS:-}" ] && [ -n "${LAZCAKONG_DEBUG_KEY_PASSWORD:-}" ]; then
+            HAS_DEBUG="true"
+          fi
+
+          HAS_RELEASE="false"
+          if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ]; then
+            HAS_RELEASE="$HAS_DEBUG"
+          elif [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${LAZCAKONG_KEYSTORE_PASSWORD:-}" ] && [ -n "${LAZCAKONG_KEY_ALIAS:-}" ] && [ -n "${LAZCAKONG_KEY_PASSWORD:-}" ]; then
+            HAS_RELEASE="true"
+          fi
+
+          if [ "$IS_RELEASE" = "true" ]; then
+            if [ "$HAS_RELEASE" = "true" ]; then
+              echo "apk_enabled=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Faltan secretos de firma Android para compilación release explícita; no se generarán claves temporales."
+            exit 1
+          fi
+
+          if [ "$HAS_DEBUG" = "true" ]; then
+            echo "apk_enabled=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::error::Compilación manual de APK solicitada pero faltan secretos ANDROID_DEBUG_* en este repositorio; ejecuta este workflow desde Lazcakong-33/LAZCAKONGYM donde vive el keystore original."
+            exit 1
+          fi
+
+          echo "apk_enabled=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::Compilación nativa Android APK omitida porque ANDROID_DEBUG_* no está configurado en este repositorio. La validación web OTA compatible con APK 7.0.0 (versionCode 70000) pasó correctamente sin bloqueos."
+
+      - name: Checkout Repository (Local or Authorized AI Studio Single-Source)
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
+          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.source_ref || 'main') || '' }}
+          token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
+          persist-credentials: false
+
+      - name: Record Checked-Out Source Commit & Verify Native Boot Resources
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        id: source_meta
+        shell: bash
+        env:
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          SOURCE_SHA=$(git rev-parse HEAD)
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Compilando APK desde commit verificado: ${SOURCE_SHA} (ref: ${SOURCE_REF_INPUT})"
+
+          grep -Fq 'applicationId "com.lazcakong.gym"' android/app/build.gradle
+          if [ "$SOURCE_REF_INPUT" = "main" ]; then
+            test -f android/app/src/main/res/drawable/splash_transparent_icon.xml
+            grep -Fiq '#090909' android/app/src/main/res/values/colors.xml
+            grep -Fq 'splash_transparent_icon' android/app/src/main/res/values-v31/styles.xml
+            grep -Fq 'resetWhenUpdate: true' capacitor.config.ts
+            grep -Fq 'launchShowDuration: 0' capacitor.config.ts
+            test -f public/assets/gorilla_giant_boot.webp
+            echo "Recursos nativos de arranque (#090909, SplashScreen transparente, gorila grande, resetWhenUpdate) verificados antes de compilar."
+          else
+            echo "Compilación de recuperación nativa desde ref ${SOURCE_REF_INPUT}; verificada identidad com.lazcakong.gym."
+          fi
+
+      - name: Setup Node.js 22
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        run: npm install --no-audit --no-fund
+
+      - name: Build Web Assets (Vite) for APK Packaging
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        env:
+          VITE_API_BASE_URL: https://lazcakongym.ai.studio
+          VITE_GOOGLE_WEB_CLIENT_ID: 13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com
+          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || inputs.version_name || '7.0.47' }}
+          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.47', inputs.version_code || '70001') || '' }}
+          VITE_OTA_CHANNEL: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'staging' || github.ref == 'refs/heads/ci/validar-voz-android' && 'staging' || github.event_name == 'workflow_dispatch' && 'staging' || 'development' }}
+          VITE_OTA_PRODUCTION_ENABLED: 'false'
+        run: npm run build
+
+      - name: Sync Capacitor Android & Verify Giant Gorilla Web Asset
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        env:
+          CAPACITOR_TELEMETRY: 'off'
+          CI: '1'
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          npx cap sync android
+          if [ "$SOURCE_REF_INPUT" = "main" ]; then
+            test -f android/app/src/main/assets/public/assets/gorilla_giant_boot.webp
+            echo "Asset gorilla_giant_boot.webp sincronizado correctamente dentro de android/app/src/main/assets/public/."
+          fi
+
+      - name: Setup Java JDK 21
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Prepare Android SDK 36 (GitHub hosted SDK, no obsolete tools package)
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK missing from GitHub runner (ANDROID_HOME / ANDROID_SDK_ROOT)."
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android command-line tools missing: $SDKMANAGER"
+            exit 1
+          fi
+          "$SDKMANAGER" --version
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+          test -f "$SDK_ROOT/platforms/android-36/android.jar"
+          test -x "$SDK_ROOT/build-tools/36.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/36.0.0/aapt"
+          echo "Android SDK 36 and build tools 36.0.0 verified."
+
+      - name: Configure Optional google-services.json from Secret
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > android/app/google-services.json
+            echo "google-services.json restaurado desde secreto seguro."
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON_BASE64 no está configurado; verificar cliente OAuth Android y registro de huellas en Firebase antes de dar Google Sign-In por listo."
+          fi
+
+      - name: Cache Gradle dependencies between builds
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle Wrapper Executable
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK (Original Installed Certificate Verified)
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && github.ref != 'refs/heads/release/7.0.0-ota' && (github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug') }}
+        working-directory: android
+        env:
+          LAZCAKONG_VERSION_CODE: ${{ github.ref == 'refs/heads/ci/validar-voz-android' && '70002' || inputs.version_code || '' }}
+          LAZCAKONG_VERSION_NAME: ${{ github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.version_name || '' }}
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          LAZCAKONG_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          LAZCAKONG_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          LAZCAKONG_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_DEBUG_KEYSTORE_BASE64:-}" ] || [ -z "${LAZCAKONG_DEBUG_KEYSTORE_PASSWORD:-}" ] || [ -z "${LAZCAKONG_DEBUG_KEY_ALIAS:-}" ] || [ -z "${LAZCAKONG_DEBUG_KEY_PASSWORD:-}" ]; then
+            echo "::error::Falta al menos uno de los cuatro secretos ANDROID_DEBUG_*; se rechaza la firma temporal."
+            exit 1
+          fi
+          DEBUG_KS_TMP="${RUNNER_TEMP}/lazcakong-debug.keystore"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$DEBUG_KS_TMP"
+          export LAZCAKONG_DEBUG_KEYSTORE_FILE="$DEBUG_KS_TMP"
+          if ! keytool -list -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::La firma debug no pudo validarse: comprueba alias, contraseña y archivo keystore de GitHub Secrets."
+            exit 1
+          fi
+          expected="ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
+          actual="$(keytool -exportcert -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Signing certificate SHA-256 ($actual) does not match original installed APK ($expected). Refusing to build incompatible APK."
+            exit 1
+          fi
+          echo "Certificado original verificado (SHA-256 coincide con la APK instalada; instalación encima garantizada sin borrar datos)."
+          echo "PUBLIC Android signing fingerprints for Firebase project configuration:"
+          keytool -exportcert -rfc -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" | openssl x509 -noout -fingerprint -sha1
+          keytool -exportcert -rfc -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" | openssl x509 -noout -fingerprint -sha256
+          # Maven Central can temporarily rate limit GitHub runners (HTTP 429).
+          # Retry with backoff instead of treating it as an app code failure.
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDebug --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Android Gradle build failed after 3 attempts."
+              exit 1
+            fi
+            echo "::warning::Gradle attempt $attempt failed; retrying after backoff."
+            sleep $((attempt * 30))
+          done
+
+      - name: Decode Existing Release Keystore & Build Signed Release APK
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && (github.ref == 'refs/heads/release/7.0.0-ota' || (github.event_name == 'workflow_dispatch' && inputs.build_type == 'release')) }}
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && secrets.ANDROID_DEBUG_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          LAZCAKONG_KEYSTORE_PASSWORD: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LAZCAKONG_KEY_ALIAS: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && secrets.ANDROID_DEBUG_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS }}
+          LAZCAKONG_KEY_PASSWORD: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && secrets.ANDROID_DEBUG_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+          LAZCAKONG_VERSION_CODE: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '70000' || inputs.version_code }}
+          LAZCAKONG_VERSION_NAME: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || inputs.version_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${LAZCAKONG_KEYSTORE_PASSWORD:-}" ] || [ -z "${LAZCAKONG_KEY_ALIAS:-}" ] || [ -z "${LAZCAKONG_KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Faltan secretos de la identidad de firma configurada para esta rama."
+            echo "No se generará ninguna clave nueva automáticamente."
+            exit 1
+          fi
+          KEYSTORE_TMP="${RUNNER_TEMP}/lazcakong-release.keystore"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_TMP"
+          export LAZCAKONG_KEYSTORE_FILE="$KEYSTORE_TMP"
+          if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ]; then
+            # Existing installed APK used the private debug signing identity; keep the same certificate.
+            expected="ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
+            actual="$(keytool -exportcert -keystore "$KEYSTORE_TMP" -storepass "$LAZCAKONG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Signing certificate does not match the previously installed APK. Refusing to build."
+              exit 1
+            fi
+            echo "Original installed APK certificate verified."
+          fi
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify APK Signature, Metadata, Integrity & Generate SHA256SUMS
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source_meta.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts-apk
+          if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ] || { [ "${{ inputs.build_type }}" = "release" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; }; then
+            APK_SRC=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          else
+            APK_SRC=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: No se encontró archivo APK compilado."
+            exit 1
+          fi
+          echo "Verifying APK integrity, signature, package ID, versionCode and packaged gorilla asset..."
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          APKSIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
+          AAPT="$SDK_ROOT/build-tools/36.0.0/aapt"
+
+          APKSIGNER_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_SRC")
+          echo "$APKSIGNER_OUT"
+
+          BADGING_LINE=$("$AAPT" dump badging "$APK_SRC" | grep -m1 "^package:")
+          echo "$BADGING_LINE"
+
+          if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ]; then
+            echo "$APKSIGNER_OUT" | grep -Fi 'certificate SHA-256 digest: ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58'
+            echo "$BADGING_LINE" | grep -F "versionCode='70000' versionName='7.0.0'"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.build_type }}" = "debug" ]; then
+            echo "$APKSIGNER_OUT" | grep -Fi 'certificate SHA-256 digest: ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58'
+            if [ -n "${{ inputs.version_code }}" ]; then
+              echo "$BADGING_LINE" | grep -F "versionCode='${{ inputs.version_code }}'"
+            fi
+            if [ -n "${{ inputs.version_name }}" ]; then
+              echo "$BADGING_LINE" | grep -F "versionName='${{ inputs.version_name }}'"
+            fi
+          fi
+
+          echo "$BADGING_LINE" | grep -F "package: name='com.lazcakong.gym'"
+          unzip -tq "$APK_SRC" >/dev/null
+          if [ "${{ inputs.source_ref || 'main' }}" = "main" ]; then
+            unzip -l "$APK_SRC" | grep -Fq "assets/public/assets/gorilla_giant_boot.webp"
+          fi
+
+          if [ -n "${{ inputs.version_name }}" ]; then
+            APK_OUT_NAME="LAZCAKONGYM-${{ inputs.version_name }}.apk"
+          else
+            APK_OUT_NAME="$(basename "$APK_SRC")"
+          fi
+
+          cp "$APK_SRC" "artifacts-apk/${APK_OUT_NAME}"
+          (cd artifacts-apk && sha256sum "${APK_OUT_NAME}" > SHA256SUMS.txt)
+
+          {
+            echo "LAZCAKONGYM — Native Android APK Verification Report"
+            echo "File: ${APK_OUT_NAME}"
+            echo "Source Commit: ${SOURCE_SHA}"
+            echo "Expected Original Certificate SHA-256: ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
+            echo "Embedded Web OTA Baseline: ${{ inputs.web_version || '7.0.47' }}"
+            echo "Package Badging: ${BADGING_LINE}"
+            echo ""
+            echo "--- APK SHA-256 ---"
+            cat artifacts-apk/SHA256SUMS.txt
+            echo ""
+            echo "--- apksigner verify --verbose --print-certs ---"
+            echo "$APKSIGNER_OUT"
+          } > artifacts-apk/CERTIFICATE_VERIFICATION.txt
+
+          echo "APK final verificado: artifacts-apk/${APK_OUT_NAME}"
+          cat artifacts-apk/SHA256SUMS.txt
+          ls -lh artifacts-apk
+
+      - name: Upload APK as Short-Lived Test Artifact (No Release, No OTA, Auto-Expires in 2 Days)
+        if: steps.apk_gate.outputs.apk_enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazcakong-gym-apk-${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'release' || github.event_name == 'workflow_dispatch' && inputs.build_type || 'debug' }}
+          path: artifacts-apk/
+          retention-days: 2
+
+      - name: Package Development OTA Bundle (Optional, Disabled by Default)
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
+        run: npm run ota:package -- --channel development
+
+      - name: Upload Development OTA Artifact
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazcakong-gym-ota-development
+          path: dist-ota/
+          retention-days: 14
+
+      - name: Cleanup Temporary Keystore & Sensitive Files
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/lazcakong-debug.keystore" || true
+          rm -f "${RUNNER_TEMP}/lazcakong-release.keystore" || true
+          rm -f android/app/google-services.json || true
+
+
+  # Independent development-only OTA hosting on GitHub Releases.
+  # Strictly restricted to push on ci/android-apk-ota; NEVER runs on workflow_dispatch or main.
+  publish-development-ota:
+    name: Publish verified DEVELOPMENT OTA (GitHub Releases)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota' }}
+    # Do not block web-only OTA on transient Maven/Android build outages.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: lazcakong-ota-development
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout current source (no production checkout)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Determine next unique development SemVer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Only prereleases tagged ota-dev-v6.4.N count. First OTA is 6.4.5,
+          # newer than the native 6.4.4 bootstrap APK.
+          LATEST_PATCH=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+            --jq '[.[].tagName | select(startswith("ota-dev-v6.4.")) | ltrimstr("ota-dev-v6.4.") | tonumber] | max // 4')
+          NEXT_PATCH=$((LATEST_PATCH + 1))
+          if [ "$NEXT_PATCH" -lt 5 ]; then NEXT_PATCH=5; fi
+          OTA_VERSION="6.4.$NEXT_PATCH"
+          echo "OTA_VERSION=$OTA_VERSION" >> "$GITHUB_ENV"
+          echo "OTA_TAG=ota-dev-v$OTA_VERSION" >> "$GITHUB_ENV"
+          echo "VITE_APP_VERSION=$OTA_VERSION" >> "$GITHUB_ENV"
+          echo "Publishing development OTA version $OTA_VERSION"
+
+      - name: Install dependencies and verify OTA tests
+        run: |
+          npm install --no-audit --no-fund
+          npm run lint
+          npx tsx src/server/__tests__/otaUpdateSystemSuite.ts
+
+      - name: Validate release changes never include native files
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The native APK has already passed CI. OTA contains ONLY dist/ assets.
+          # Publishing a bundle with native changes would mislead the client.
+          # Explicit native changes are blocked from OTA and require APK.
+          if ! git rev-parse "${GITHUB_SHA}^1" >/dev/null 2>&1; then
+            echo "::error::Cannot inspect previous commit. Refusing unchecked OTA publishing."
+            exit 1
+          fi
+          CHANGED=$(git diff --name-only "${GITHUB_SHA}^1" "${GITHUB_SHA}")
+          if printf '%s\n' "$CHANGED" | grep -E '^(android/|ios/|capacitor\.config\.|package(-lock)?\.json)' ; then
+            echo "::error::Native/package configuration changed. A full signed APK is required; refusing OTA publishing."
+            exit 1
+          fi
+
+      - name: Build OTA web assets at exact version
+        env:
+          VITE_API_BASE_URL: https://lazcakongym.ai.studio
+          VITE_GOOGLE_WEB_CLIENT_ID: 13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com
+          VITE_OTA_CHANNEL: development
+          VITE_OTA_PRODUCTION_ENABLED: 'false'
+        run: npm run build
+
+      - name: Package, verify and set immutable GitHub release URL
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run ota:package -- --channel development --version "$OTA_VERSION"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import crypto from 'node:crypto';
+          const tag = process.env.OTA_TAG;
+          const version = process.env.OTA_VERSION;
+          const zipName = `lazcakongym-ota-${version}.zip`;
+          const zipPath = path.resolve('dist-ota', zipName);
+          const manifestPath = path.resolve('dist-ota/manifest.development.json');
+          const bundle = fs.readFileSync(zipPath);
+          const checksum = crypto.createHash('sha256').update(bundle).digest('hex');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          if (manifest.version !== version || manifest.checksum !== checksum || manifest.channel !== 'development') {
+            throw new Error('Manifest/package mismatch; refusing development publication');
+          }
+          manifest.url = `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${tag}/${zipName}`;
+          manifest.releaseNotes = 'LAZCAKONG GYM — actualización segura de interfaz y biblioteca, sin reinstalar APK.';
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+          console.log(`Verified web-only OTA ${version} (SHA-256 ${checksum.slice(0, 12)}...)`);
+          NODE
+
+      - name: Publish development pre-release with permanent versioned ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Never use --clobber: immutable versioned releases are safer for checksums.
+          gh release create "$OTA_TAG" "dist-ota/lazcakongym-ota-$OTA_VERSION.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "LAZCAKONG GYM development OTA $OTA_VERSION" \
+            --notes "Web-only development OTA. Not a production rollout. Android native changes require a separate APK." \
+            --prerelease --latest=false
+
+      - name: Download release asset and validate SHA-256 before publishing index
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ota-verified"
+          gh release download "$OTA_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "lazcakongym-ota-$OTA_VERSION.zip" -D "$RUNNER_TEMP/ota-verified"
+          sha256sum "dist-ota/lazcakongym-ota-$OTA_VERSION.zip"
+          cmp "dist-ota/lazcakongym-ota-$OTA_VERSION.zip" \
+            "$RUNNER_TEMP/ota-verified/lazcakongym-ota-$OTA_VERSION.zip"
+          unzip -tq "$RUNNER_TEMP/ota-verified/lazcakongym-ota-$OTA_VERSION.zip"
+
+      - name: Atomically update development manifest index (never main or production)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          INDEX_PATH="ota/manifest.development.json"
+          INDEX_SHA=$(gh api "repos/$GITHUB_REPOSITORY/contents/$INDEX_PATH?ref=ota-development" --jq '.sha')
+          MANIFEST_BASE64=$(base64 -w0 dist-ota/manifest.development.json)
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/$INDEX_PATH" \
+            -f "branch=ota-development" \
+            -f "sha=$INDEX_SHA" \
+            -f "message=publish: verified development OTA $OTA_VERSION" \
+            -f "content=$MANIFEST_BASE64" \
+            --jq '.commit.sha'
+          echo "Development manifest index points to $OTA_TAG"

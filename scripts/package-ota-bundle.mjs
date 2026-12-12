@@ -14,6 +14,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
@@ -28,6 +29,195 @@ const NATIVE_CHANGE_PATTERNS = [
   /^capacitor\.config\.(ts|js|json)$/i,
   /^package(-lock)?\.json$/i,
 ];
+
+export const ALLOWED_OTA_ZIP_EXTENSIONS = new Set([
+  '.html',
+  '.css',
+  '.js',
+  '.mjs',
+  '.json',
+  '.webmanifest',
+  '.txt',
+  '.png',
+  '.gif',
+  '.ico',
+  '.jpg',
+  '.jpeg',
+  '.svg',
+  '.webp',
+  '.woff',
+  '.woff2',
+  '.mp4',
+  '.webm',
+  '.avif',
+  '.ogg',
+  '.mp3',
+  '.wav',
+  '.ttf',
+  '.otf',
+]);
+
+export const FORBIDDEN_OTA_ZIP_ENTRY_PATTERNS = [
+  {
+    reason: 'directorio diagnóstico assets/aistudio/',
+    regex: /(^|\/)(?:public\/)?assets\/aistudio(\/|$)/i,
+  },
+  {
+    reason: 'captura de pantalla diagnóstica',
+    regex: /(^|\/)(?:screenshot|screen_shot|captura)[_-][^/]*\.(?:png|jpe?g|webp|gif|bmp)$/i,
+  },
+  {
+    reason: 'adjunto de diagnóstico en texto/base64',
+    regex: /(^|\/)(?:lazcakong_correccion_[^/]+|[^/]+_base64_[a-f0-9]+)\.txt$/i,
+  },
+  {
+    reason: 'archivo de variables de entorno/secretos (.env)',
+    regex: /(^|\/)\.env(?:\..+)?$/i,
+  },
+  {
+    reason: 'clave privada, certificado o keystore',
+    regex: /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
+  },
+  {
+    reason: 'clave SSH privada o pública',
+    regex: /(^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
+  },
+  {
+    reason: 'credencial JSON de Firebase o nube',
+    regex: /(^|\/)(?:google-services|serviceaccountkey|service-?account[^/]*|firebase-adminsdk[^/]*|credentials[^/]*|secrets[^/]*)\.json$/i,
+  },
+];
+
+export function readZipCentralDirectoryEntries(zipBuffer) {
+  if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
+    throw new Error('Archivo ZIP inválido o truncado (< 22 bytes).');
+  }
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end of buffer
+  const minOffset = Math.max(0, zipBuffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuffer.length - 22; i >= minOffset; i -= 1) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('No se encontró cabecera EOCD en el archivo ZIP.');
+  }
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const centralDirSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  const centralDirOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+
+  if (centralDirOffset + centralDirSize > zipBuffer.length) {
+    throw new Error('Directorio central ZIP fuera de rango.');
+  }
+
+  const entries = [];
+  let cursor = centralDirOffset;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (cursor + 46 > zipBuffer.length || zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error(`Entrada de directorio central ZIP corrupta en índice ${idx}.`);
+    }
+    const nameLength = zipBuffer.readUInt16LE(cursor + 28);
+    const extraLength = zipBuffer.readUInt16LE(cursor + 30);
+    const commentLength = zipBuffer.readUInt16LE(cursor + 32);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLength;
+    if (nameEnd > zipBuffer.length) {
+      throw new Error(`Nombre de entrada ZIP truncado en índice ${idx}.`);
+    }
+    entries.push(zipBuffer.slice(nameStart, nameEnd).toString('utf8'));
+    cursor = nameEnd + extraLength + commentLength;
+  }
+
+  return entries;
+}
+
+export function auditOtaZipEntries(entryNames) {
+  const violations = [];
+  const seen = new Set();
+  const normalizedEntries = [];
+
+  for (const rawName of entryNames || []) {
+    const name = String(rawName || '');
+    normalizedEntries.push(name);
+    if (seen.has(name)) {
+      violations.push(`Entrada duplicada en ZIP: ${name}`);
+      continue;
+    }
+    seen.add(name);
+
+    if (name.endsWith('/')) continue;
+
+    if (name.startsWith('/') || name.includes('\\')) {
+      violations.push(`Ruta ZIP insegura o absoluta: ${name}`);
+      continue;
+    }
+    const segments = name.split('/');
+    if (segments.some((seg) => seg === '..' || seg === '.')) {
+      violations.push(`Path traversal prohibido en ZIP: ${name}`);
+      continue;
+    }
+
+    let matchedForbidden = false;
+    for (const rule of FORBIDDEN_OTA_ZIP_ENTRY_PATTERNS) {
+      if (rule.regex.test(name)) {
+        violations.push(`Archivo prohibido en ZIP (${rule.reason}): ${name}`);
+        matchedForbidden = true;
+      }
+    }
+    if (matchedForbidden) continue;
+
+    if (segments.some((seg) => seg.startsWith('.'))) {
+      violations.push(`Archivo o directorio oculto prohibido en ZIP: ${name}`);
+      continue;
+    }
+
+    const ext = path.posix.extname(name).toLowerCase();
+    if (!ALLOWED_OTA_ZIP_EXTENSIONS.has(ext)) {
+      violations.push(`Extensión no permitida en paquete OTA web (${ext || 'sin extensión'}): ${name}`);
+    }
+  }
+
+  if (!seen.has('index.html')) {
+    violations.push('El paquete OTA ZIP no contiene index.html en la raíz.');
+  }
+
+  const isFullProductionBundle =
+    seen.has('index.html') &&
+    normalizedEntries.some((n) => /^assets\/index-[^/]+\.js$/i.test(n));
+  if (isFullProductionBundle) {
+    for (const requiredAsset of [
+      'assets/mapa_interactivo.jpg',
+      'images/anatomia-frontal.png',
+      'images/anatomia-posterior.png',
+    ]) {
+      if (!seen.has(requiredAsset)) {
+        violations.push(
+          `Recurso obligatorio ausente en el ZIP OTA: ${requiredAsset}`
+        );
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    entryCount: normalizedEntries.filter((n) => !n.endsWith('/')).length,
+    entries: normalizedEntries,
+    violations,
+  };
+}
+
+export function auditOtaZipBuffer(zipBuffer) {
+  const entries = readZipCentralDirectoryEntries(zipBuffer);
+  return auditOtaZipEntries(entries);
+}
+
+export function auditOtaZipFile(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  return auditOtaZipBuffer(buf);
+}
 
 function computeCrc32(buffer) {
   let crc = 0xffffffff;
@@ -55,7 +245,7 @@ function collectFilesRecursively(rootDir, currentDir = rootDir) {
   return results;
 }
 
-function buildZipBuffer(files) {
+export function buildZipBuffer(files) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -169,11 +359,13 @@ function parseCliArgs(argv) {
     urgency: process.env.OTA_URGENCY === 'critical' ? 'critical' : 'optional',
     apkUrl: process.env.OTA_APK_DOWNLOAD_URL || DEFAULT_RELEASE_APK_URL,
     bundleBasePath: '',
+    auditZip: '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--native-changed') args.nativeChanged = true;
+    else if (token === '--audit-zip' && argv[i + 1]) args.auditZip = argv[++i];
     else if (token === '--version' && argv[i + 1]) args.version = argv[++i];
     else if (token === '--build-id' && argv[i + 1]) args.buildId = argv[++i];
     else if (token === '--source-commit' && argv[i + 1]) args.sourceCommit = argv[++i];
@@ -206,6 +398,27 @@ function resolveFallbackVersion() {
 
 function main() {
   const args = parseCliArgs(process.argv.slice(2));
+
+  if (args.auditZip) {
+    const resolvedZip = path.resolve(args.auditZip);
+    if (!fs.existsSync(resolvedZip)) {
+      console.error(`[OTA AUDIT ERROR] Archivo ZIP no encontrado: ${resolvedZip}`);
+      process.exit(1);
+    }
+    const result = auditOtaZipFile(resolvedZip);
+    if (!result.ok) {
+      console.error(`[OTA BLOCKED] Auditoría de inventario ZIP rechazada para ${resolvedZip}:`);
+      for (const v of result.violations) {
+        console.error(`  - ${v}`);
+      }
+      process.exit(1);
+    }
+    console.log(
+      `[OTA AUDIT OK] ${path.basename(resolvedZip)} limpio (${result.entryCount} archivos; 0 assets/aistudio, 0 capturas diagnósticas, 0 credenciales).`
+    );
+    return;
+  }
+
   if (args.nativeChanged) {
     console.error('[OTA BLOCKED] Se indicaron cambios nativos (--native-changed). Compila un APK nuevo; no uses OTA.');
     process.exit(1);
@@ -223,8 +436,8 @@ function main() {
   }
 
   const rawVersion = (args.version || resolveFallbackVersion()).replace(/^v/i, '');
-  if (rawVersion === '7.0.20') {
-    console.error('[OTA BLOCKED] La versión 7.0.20 fue cancelada definitivamente. Usa 7.0.21 o superior.');
+  if (rawVersion === '7.0.20' || rawVersion === '7.0.21') {
+    console.error(`[OTA BLOCKED] La versión ${rawVersion} fue cancelada definitivamente. Usa 7.0.22 o superior.`);
     process.exit(1);
   }
 
@@ -247,6 +460,17 @@ function main() {
   }
 
   const files = collectFilesRecursively(DIST_DIR);
+
+  // Fail-closed pre-packaging check on dist/ inventory
+  const preZipAudit = auditOtaZipEntries(files.map((f) => f.zipPath));
+  if (!preZipAudit.ok) {
+    console.error('[OTA BLOCKED] dist/ contiene archivos prohibidos. Abortando ANTES de empaquetar o firmar:');
+    for (const v of preZipAudit.violations) {
+      console.error(`  - ${v}`);
+    }
+    process.exit(1);
+  }
+
   const zipBuffer = buildZipBuffer(files);
   const checksum = crypto.createHash('sha256').update(zipBuffer).digest('hex');
 
@@ -254,6 +478,17 @@ function main() {
   const zipFilename = `lazcakongym-ota-${rawVersion.replace(/[^a-zA-Z0-9._-]/g, '_')}.zip`;
   const zipPath = path.join(OTA_OUT_DIR, zipFilename);
   fs.writeFileSync(zipPath, zipBuffer);
+
+  // Fail-closed verification directly against the written ZIP Central Directory BEFORE signing or emitting manifest
+  const realZipAudit = auditOtaZipFile(zipPath);
+  if (!realZipAudit.ok) {
+    fs.rmSync(zipPath, { force: true });
+    console.error('[OTA BLOCKED] El ZIP generado falló la auditoría real de inventario. ZIP eliminado ANTES de firmar/publicar:');
+    for (const v of realZipAudit.violations) {
+      console.error(`  - ${v}`);
+    }
+    process.exit(1);
+  }
 
   const normalizedBase = args.baseUrl.replace(/\/+$/, '');
   const resolvedZipUrl = args.bundleBasePath
@@ -315,10 +550,17 @@ function main() {
     'utf8'
   );
 
-  console.log(`[OTA READY] Bundle: ${zipFilename} (${zipBuffer.length} bytes)`);
+  console.log(`[OTA READY] Bundle: ${zipFilename} (${zipBuffer.length} bytes, ${realZipAudit.entryCount} archivos auditados)`);
   console.log(`[OTA READY] SHA-256: ${checksum}`);
   console.log(`[OTA READY] Signed: ${manifest.signature ? 'Ed25519' : 'unsigned (checksum-only)'}`);
   console.log(`[OTA READY] Manifest (${cleanChannel}): ${manifestPath}`);
 }
 
-main();
+const isMainModule =
+  typeof process !== 'undefined' &&
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  main();
+}
