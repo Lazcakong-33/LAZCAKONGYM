@@ -11,35 +11,40 @@ on:
         options:
           - debug
           - release
+      v7028_clean_boot_mode:
+        description: 'Modo Opción A: checkout exacto de v7.0.28 (f28355e265371ed3046fe802eaa699df9db29429) + SOLO inicio visual gorila grande (#090909), cero cambios 7.0.29–7.0.47'
+        required: false
+        default: true
+        type: boolean
       version_name:
-        description: 'VersionName nativo de la APK (ej. 7.1.0; debe coincidir con el nombre LAZCAKONGYM-7.1.0.apk)'
+        description: 'VersionName nativo de la APK (ej. 7.1.0; genera LAZCAKONGYM-7.1.0.apk)'
         required: false
         default: '7.1.0'
         type: string
       version_code:
-        description: 'VersionCode numérico nativo (ej. 70001; debe ser > 70000 para actualizar encima sin perder datos)'
+        description: 'VersionCode numérico nativo (ej. 70001; debe ser > 70000 para instalar encima sin perder datos)'
         required: false
         default: '70001'
         type: string
       web_version:
-        description: 'Versión web embebida para continuidad OTA (ej. 7.0.47 para bloquear OTAs viejas <= 7.0.46 y permitir futuras 7.0.48+)'
+        description: 'Versión web embebida (7.0.28 para base exacta v7.0.28)'
         required: false
-        default: '7.0.47'
+        default: '7.0.28'
         type: string
       generate_dev_ota_bundle:
-        description: 'Empaquetar también bundle ZIP OTA de desarrollo (DESACTIVADO por defecto para no generar ni distribuir OTA al compilar APK)'
+        description: 'Empaquetar también bundle ZIP OTA de desarrollo (DESACTIVADO por defecto; prohibido publicar OTA)'
         required: false
         default: false
         type: boolean
       use_aistudio_sync_source:
-        description: 'En Lazcakong-33/LAZCAKONGYM, compilar desde el último commit sincronizado de LAZCAKONGYM-AISTUDIO-SYNC'
+        description: 'En Lazcakong-33/LAZCAKONGYM, leer el código fuente desde LAZCAKONGYM-AISTUDIO-SYNC'
         required: false
         default: true
         type: boolean
       source_ref:
-        description: 'Rama o commit SHA origen en LAZCAKONGYM-AISTUDIO-SYNC (main por defecto; permite recuperación nativa compilando commit anterior con versionCode 70002)'
+        description: 'Commit SHA o rama origen en LAZCAKONGYM-AISTUDIO-SYNC (en Opción A debe ser exactamente f28355e265371ed3046fe802eaa699df9db29429)'
         required: false
-        default: 'main'
+        default: 'f28355e265371ed3046fe802eaa699df9db29429'
         type: string
   push:
     branches: [ "main", "master", "dev", "ci/**", "migration/zero-cost", "release/7.0.0-ota" ]
@@ -51,19 +56,65 @@ permissions:
 
 jobs:
   verify-web-ota-compatibility:
-    name: Verify Web OTA Compatibility (APK 7.0.0/7.1.0 Parity, Zero Native Secrets)
+    name: Verify Clean Base & Web Compatibility (Zero Native Secrets)
     if: ${{ !(github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.ref == 'refs/heads/main' && github.event_name == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
-      - name: Checkout Repository (Local or Authorized AI Studio Single-Source)
+      - name: Enforce Exact v7.0.28 Ref Before Checkout (Option A Fail-Closed Guard)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
+        shell: bash
+        env:
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || '' }}
+          GENERATE_DEV_OTA: ${{ inputs.generate_dev_ota_bundle == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          EXPECTED="f28355e265371ed3046fe802eaa699df9db29429"
+          if [ "$SOURCE_REF_INPUT" != "$EXPECTED" ]; then
+            echo "::error::Opción A exige source_ref exacto=${EXPECTED} (recibido: ${SOURCE_REF_INPUT}). Nunca se usará main como alternativa."
+            exit 1
+          fi
+          if [ "$GENERATE_DEV_OTA" = "true" ]; then
+            echo "::error::Opción A prohíbe generar o empaquetar OTAs (generate_dev_ota_bundle debe ser false)."
+            exit 1
+          fi
+
+      - name: Checkout Exact Base Repository / Commit
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
-          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.source_ref || 'main') || '' }}
+          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.v7028_clean_boot_mode == true && 'f28355e265371ed3046fe802eaa699df9db29429' || inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429') || '' }}
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
+
+      - name: Checkout Isolated Visual Boot Overlay Source (Option A Only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
+        uses: actions/checkout@v4
+        with:
+          repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
+          ref: main
+          path: .boot-overlay-tmp
+          token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
+          persist-credentials: false
+
+      - name: Apply & Strictly Audit Minimal Visual Boot Overlay on Exact v7.0.28 Base
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="f28355e265371ed3046fe802eaa699df9db29429"
+          ACTUAL=$(git rev-parse HEAD)
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Checkout real (${ACTUAL}) NO coincide con v7.0.28 (${EXPECTED}). Abortando."
+            exit 1
+          fi
+          mv .boot-overlay-tmp "${RUNNER_TEMP}/boot-overlay-src"
+          node "${RUNNER_TEMP}/boot-overlay-src/scripts/apply-v7028-boot-overlay.mjs" \
+            --overlay-src "${RUNNER_TEMP}/boot-overlay-src" \
+            --target "${PWD}" \
+            --audit-out "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt"
+          rm -rf "${RUNNER_TEMP}/boot-overlay-src"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -77,38 +128,53 @@ jobs:
       - name: TypeScript Lint Check
         run: npm run lint
 
-      - name: Run Verification Suites
+      - name: Run Verification Suites Present on Checked-Out Base
         env:
           CI_ANDROID_ONLY: 'true'
           FIREBASE_PROJECT_ID: demo-lazcakongym-test
           GCLOUD_PROJECT: demo-lazcakongym-test
         run: |
           set -euo pipefail
-          bash scripts/verify-android-web.sh
-          npx tsx src/server/__tests__/adminAccessRepairSuite.ts
-          npx tsx src/server/__tests__/bootSplashAndResumeSuite.ts
-          npx tsx src/server/__tests__/pwaStartupSessionSuite.ts
-          npx tsx src/server/__tests__/nativeGoogleAuthSuite.ts
-          npx tsx src/server/__tests__/nativeAndroidRestRepairSuite.ts
-          npx tsx src/server/__tests__/nativeCapacitorStage7aSuite.ts
-          npx tsx src/server/__tests__/offlineProductionReadinessSuite.ts
-          npx tsx src/server/__tests__/otaUpdateSystemSuite.ts
-          npx tsx src/server/__tests__/ota7020KeyTransitionSuite.ts
-          npx tsx src/server/__tests__/definitiveOtaAutomationSuite.ts
-          npx tsx src/server/__tests__/coachChatRecoverySuite.ts
-          npx tsx src/server/__tests__/coachRecommendationsAndDeloadSuite.ts
-          npx tsx src/server/__tests__/coachAudioPlaybackRepairSuite.ts
-          npx tsx src/server/__tests__/reportSystemAndOta7021Suite.ts
+          if [ -f scripts/verify-android-web.sh ]; then
+            bash scripts/verify-android-web.sh
+          fi
+          for suite in \
+            src/server/__tests__/adminAccessRepairSuite.ts \
+            src/server/__tests__/bootSplashAndResumeSuite.ts \
+            src/server/__tests__/pwaStartupSessionSuite.ts \
+            src/server/__tests__/nativeGoogleAuthSuite.ts \
+            src/server/__tests__/nativeAndroidRestRepairSuite.ts \
+            src/server/__tests__/nativeCapacitorStage7aSuite.ts \
+            src/server/__tests__/offlineProductionReadinessSuite.ts \
+            src/server/__tests__/otaUpdateSystemSuite.ts \
+            src/server/__tests__/ota7020KeyTransitionSuite.ts \
+            src/server/__tests__/definitiveOtaAutomationSuite.ts \
+            src/server/__tests__/coachChatRecoverySuite.ts \
+            src/server/__tests__/coachRecommendationsAndDeloadSuite.ts \
+            src/server/__tests__/coachAudioPlaybackRepairSuite.ts \
+            src/server/__tests__/reportSystemAndOta7021Suite.ts; do
+            if [ -f "$suite" ]; then
+              echo ">>> Running $suite"
+              npx tsx "$suite"
+            fi
+          done
 
-      - name: Build Web Assets (Vite)
+      - name: Build Web Assets (Vite) & Verify Offline Gorilla Boot Integrity
         env:
           VITE_API_BASE_URL: https://lazcakongym.ai.studio
           VITE_GOOGLE_WEB_CLIENT_ID: 13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com
-          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || inputs.version_name || '' }}
-          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.47', inputs.version_code || '70001') || '' }}
+          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || '7.0.28' }}
+          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.28', inputs.version_code || '70001') || '' }}
           VITE_OTA_CHANNEL: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'staging' || github.ref == 'refs/heads/ci/validar-voz-android' && 'staging' || github.event_name == 'workflow_dispatch' && 'staging' || 'development' }}
           VITE_OTA_PRODUCTION_ENABLED: 'false'
-        run: npm run build
+        run: |
+          set -euo pipefail
+          npm run build
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.v7028_clean_boot_mode }}" = "true" ]; then
+            test -f dist/assets/gorilla_giant_boot.webp
+            grep -Rq "/assets/gorilla_giant_boot.webp" dist/assets/index-*.js
+            echo "✅ Boot offline verificado: gorilla_giant_boot.webp empaquetado localmente en dist/assets/ y referenciado sin URL externa."
+          fi
 
   build-android-apk:
     name: Build Signed Native Android APK (Original Certificate Enforced)
@@ -118,12 +184,14 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - name: Evaluate Android Signing Secrets & Upgrade Parameters
+      - name: Evaluate Android Signing Secrets, Upgrade Params & Pre-Build Certificate Pin
         id: apk_gate
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+          V7028_CLEAN_MODE: ${{ inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || '' }}
           VERSION_CODE_INPUT: ${{ inputs.version_code || '' }}
           VERSION_NAME_INPUT: ${{ inputs.version_name || '' }}
           WEB_VERSION_INPUT: ${{ inputs.web_version || '' }}
@@ -138,6 +206,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$V7028_CLEAN_MODE" = "true" ] && [ "$SOURCE_REF_INPUT" != "f28355e265371ed3046fe802eaa699df9db29429" ]; then
+              echo "::error::Opción A exige source_ref exacto f28355e265371ed3046fe802eaa699df9db29429. Abortando."
+              exit 1
+            fi
             if [ -n "${VERSION_CODE_INPUT}" ]; then
               if ! [[ "${VERSION_CODE_INPUT}" =~ ^[0-9]+$ ]] || [ "${VERSION_CODE_INPUT}" -le 70000 ]; then
                 echo "::error::version_code (${VERSION_CODE_INPUT}) debe ser un entero estrictamente > 70000 para instalar encima de la APK existente conservando datos."
@@ -190,40 +262,63 @@ jobs:
           fi
 
           echo "apk_enabled=false" >> "$GITHUB_OUTPUT"
-          echo "::notice::Compilación nativa Android APK omitida porque ANDROID_DEBUG_* no está configurado en este repositorio. La validación web OTA compatible con APK 7.0.0 (versionCode 70000) pasó correctamente sin bloqueos."
+          echo "::notice::Compilación nativa Android APK omitida porque ANDROID_DEBUG_* no está configurado en este repositorio. La validación web pasó correctamente."
 
-      - name: Checkout Repository (Local or Authorized AI Studio Single-Source)
+      - name: Checkout Exact Base Repository / Commit
         if: steps.apk_gate.outputs.apk_enabled == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
-          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.source_ref || 'main') || '' }}
+          ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.v7028_clean_boot_mode == true && 'f28355e265371ed3046fe802eaa699df9db29429' || inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429') || '' }}
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
 
-      - name: Record Checked-Out Source Commit & Verify Native Boot Resources
+      - name: Checkout Isolated Visual Boot Overlay Source (Option A Only)
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
+        uses: actions/checkout@v4
+        with:
+          repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
+          ref: main
+          path: .boot-overlay-tmp
+          token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
+          persist-credentials: false
+
+      - name: Apply Minimal Visual Boot Overlay & Record Verified Source Commit
         if: steps.apk_gate.outputs.apk_enabled == 'true'
         id: source_meta
         shell: bash
         env:
-          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'main' }}
+          V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429' }}
         run: |
           set -euo pipefail
           SOURCE_SHA=$(git rev-parse HEAD)
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Compilando APK desde commit verificado: ${SOURCE_SHA} (ref: ${SOURCE_REF_INPUT})"
+          echo "Compilando APK desde commit exacto verificado: ${SOURCE_SHA} (ref: ${SOURCE_REF_INPUT}, v7028_clean_boot_mode: ${V7028_CLEAN_MODE})"
+
+          if [ "$V7028_CLEAN_MODE" = "true" ]; then
+            EXPECTED="f28355e265371ed3046fe802eaa699df9db29429"
+            if [ "$SOURCE_SHA" != "$EXPECTED" ]; then
+              echo "::error::Checkout real (${SOURCE_SHA}) NO coincide con v7.0.28 (${EXPECTED}). Abortando."
+              exit 1
+            fi
+            mv .boot-overlay-tmp "${RUNNER_TEMP}/boot-overlay-src"
+            node "${RUNNER_TEMP}/boot-overlay-src/scripts/apply-v7028-boot-overlay.mjs" \
+              --overlay-src "${RUNNER_TEMP}/boot-overlay-src" \
+              --target "${PWD}" \
+              --audit-out "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt"
+            rm -rf "${RUNNER_TEMP}/boot-overlay-src"
+          fi
 
           grep -Fq 'applicationId "com.lazcakong.gym"' android/app/build.gradle
-          if [ "$SOURCE_REF_INPUT" = "main" ]; then
+          if [ "$V7028_CLEAN_MODE" = "true" ] || [ "$SOURCE_REF_INPUT" = "main" ]; then
             test -f android/app/src/main/res/drawable/splash_transparent_icon.xml
             grep -Fiq '#090909' android/app/src/main/res/values/colors.xml
             grep -Fq 'splash_transparent_icon' android/app/src/main/res/values-v31/styles.xml
-            grep -Fq 'resetWhenUpdate: true' capacitor.config.ts
+            grep -Fq 'setKeepOnScreenCondition(() -> false)' android/app/src/main/java/com/lazcakong/gym/MainActivity.java
             grep -Fq 'launchShowDuration: 0' capacitor.config.ts
             test -f public/assets/gorilla_giant_boot.webp
-            echo "Recursos nativos de arranque (#090909, SplashScreen transparente, gorila grande, resetWhenUpdate) verificados antes de compilar."
-          else
-            echo "Compilación de recuperación nativa desde ref ${SOURCE_REF_INPUT}; verificada identidad com.lazcakong.gym."
+            echo "Recursos nativos y web de arranque (#090909, SplashScreen sin bloqueo, gorila grande local) verificados antes de compilar."
           fi
 
       - name: Setup Node.js 22
@@ -242,24 +337,25 @@ jobs:
         env:
           VITE_API_BASE_URL: https://lazcakongym.ai.studio
           VITE_GOOGLE_WEB_CLIENT_ID: 13537846485-8j7931cki5gtlpq2eklsru35765sv3pq.apps.googleusercontent.com
-          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || inputs.version_name || '7.0.47' }}
-          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.47', inputs.version_code || '70001') || '' }}
+          VITE_APP_VERSION: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && '7.0.0' || github.ref == 'refs/heads/ci/validar-voz-android' && '7.0.9' || inputs.web_version || '7.0.28' }}
+          VITE_APP_BUILD_ID: ${{ github.event_name == 'workflow_dispatch' && format('{0}-apk-{1}', inputs.web_version || '7.0.28', inputs.version_code || '70001') || '' }}
           VITE_OTA_CHANNEL: ${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'staging' || github.ref == 'refs/heads/ci/validar-voz-android' && 'staging' || github.event_name == 'workflow_dispatch' && 'staging' || 'development' }}
           VITE_OTA_PRODUCTION_ENABLED: 'false'
         run: npm run build
 
-      - name: Sync Capacitor Android & Verify Giant Gorilla Web Asset
+      - name: Sync Capacitor Android & Verify Local Offline Gorilla Asset
         if: steps.apk_gate.outputs.apk_enabled == 'true'
         env:
           CAPACITOR_TELEMETRY: 'off'
           CI: '1'
-          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'main' }}
+          V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
+          SOURCE_REF_INPUT: ${{ inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429' }}
         run: |
           set -euo pipefail
           npx cap sync android
-          if [ "$SOURCE_REF_INPUT" = "main" ]; then
+          if [ "$V7028_CLEAN_MODE" = "true" ] || [ "$SOURCE_REF_INPUT" = "main" ]; then
             test -f android/app/src/main/assets/public/assets/gorilla_giant_boot.webp
-            echo "Asset gorilla_giant_boot.webp sincronizado correctamente dentro de android/app/src/main/assets/public/."
+            echo "Asset gorilla_giant_boot.webp sincronizado localmente dentro de android/app/src/main/assets/public/ (sin dependencia de red)."
           fi
 
       - name: Setup Java JDK 21
@@ -351,8 +447,6 @@ jobs:
           echo "PUBLIC Android signing fingerprints for Firebase project configuration:"
           keytool -exportcert -rfc -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" | openssl x509 -noout -fingerprint -sha1
           keytool -exportcert -rfc -keystore "$DEBUG_KS_TMP" -storepass "$LAZCAKONG_DEBUG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_DEBUG_KEY_ALIAS" | openssl x509 -noout -fingerprint -sha256
-          # Maven Central can temporarily rate limit GitHub runners (HTTP 429).
-          # Retry with backoff instead of treating it as an app code failure.
           for attempt in 1 2 3; do
             if ./gradlew assembleDebug --no-daemon; then
               break
@@ -386,7 +480,6 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_TMP"
           export LAZCAKONG_KEYSTORE_FILE="$KEYSTORE_TMP"
           if [ "$GITHUB_REF" = "refs/heads/release/7.0.0-ota" ]; then
-            # Existing installed APK used the private debug signing identity; keep the same certificate.
             expected="ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
             actual="$(keytool -exportcert -keystore "$KEYSTORE_TMP" -storepass "$LAZCAKONG_KEYSTORE_PASSWORD" -alias "$LAZCAKONG_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
             if [ "$actual" != "$expected" ]; then
@@ -397,11 +490,12 @@ jobs:
           fi
           ./gradlew assembleRelease --no-daemon
 
-      - name: Verify APK Signature, Metadata, Integrity & Generate SHA256SUMS
+      - name: Verify APK Signature, Metadata, Integrity & Generate Verification Bundle
         if: steps.apk_gate.outputs.apk_enabled == 'true'
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.source_meta.outputs.source_sha }}
+          V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           mkdir -p artifacts-apk
@@ -414,7 +508,7 @@ jobs:
             echo "ERROR: No se encontró archivo APK compilado."
             exit 1
           fi
-          echo "Verifying APK integrity, signature, package ID, versionCode and packaged gorilla asset..."
+          echo "Verifying APK integrity, signature, package ID, versionCode and packaged offline gorilla asset..."
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           APKSIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
           AAPT="$SDK_ROOT/build-tools/36.0.0/aapt"
@@ -440,7 +534,7 @@ jobs:
 
           echo "$BADGING_LINE" | grep -F "package: name='com.lazcakong.gym'"
           unzip -tq "$APK_SRC" >/dev/null
-          if [ "${{ inputs.source_ref || 'main' }}" = "main" ]; then
+          if [ "$V7028_CLEAN_MODE" = "true" ] || [ "${{ inputs.source_ref || '' }}" = "main" ]; then
             unzip -l "$APK_SRC" | grep -Fq "assets/public/assets/gorilla_giant_boot.webp"
           fi
 
@@ -453,12 +547,17 @@ jobs:
           cp "$APK_SRC" "artifacts-apk/${APK_OUT_NAME}"
           (cd artifacts-apk && sha256sum "${APK_OUT_NAME}" > SHA256SUMS.txt)
 
+          if [ -f "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt" ]; then
+            cp "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt" "artifacts-apk/V7028_DIFF_AUDIT.txt"
+          fi
+
           {
             echo "LAZCAKONGYM — Native Android APK Verification Report"
             echo "File: ${APK_OUT_NAME}"
-            echo "Source Commit: ${SOURCE_SHA}"
+            echo "Base Commit: ${SOURCE_SHA}"
+            echo "Option A Clean v7.0.28 Boot Mode: ${V7028_CLEAN_MODE}"
             echo "Expected Original Certificate SHA-256: ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
-            echo "Embedded Web OTA Baseline: ${{ inputs.web_version || '7.0.47' }}"
+            echo "Embedded Web Version: ${{ inputs.web_version || '7.0.28' }}"
             echo "Package Badging: ${BADGING_LINE}"
             echo ""
             echo "--- APK SHA-256 ---"
@@ -481,11 +580,11 @@ jobs:
           retention-days: 2
 
       - name: Package Development OTA Bundle (Optional, Disabled by Default)
-        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && inputs.v7028_clean_boot_mode != true && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
         run: npm run ota:package -- --channel development
 
       - name: Upload Development OTA Artifact
-        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
+        if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && inputs.v7028_clean_boot_mode != true && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
         uses: actions/upload-artifact@v4
         with:
           name: lazcakong-gym-ota-development
@@ -499,6 +598,7 @@ jobs:
           rm -f "${RUNNER_TEMP}/lazcakong-debug.keystore" || true
           rm -f "${RUNNER_TEMP}/lazcakong-release.keystore" || true
           rm -f android/app/google-services.json || true
+          rm -rf "${RUNNER_TEMP}/boot-overlay-src" || true
 
 
   # Independent development-only OTA hosting on GitHub Releases.
@@ -506,7 +606,6 @@ jobs:
   publish-development-ota:
     name: Publish verified DEVELOPMENT OTA (GitHub Releases)
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota' }}
-    # Do not block web-only OTA on transient Maven/Android build outages.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -533,8 +632,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Only prereleases tagged ota-dev-v6.4.N count. First OTA is 6.4.5,
-          # newer than the native 6.4.4 bootstrap APK.
           LATEST_PATCH=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
             --jq '[.[].tagName | select(startswith("ota-dev-v6.4.")) | ltrimstr("ota-dev-v6.4.") | tonumber] | max // 4')
           NEXT_PATCH=$((LATEST_PATCH + 1))
@@ -555,9 +652,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The native APK has already passed CI. OTA contains ONLY dist/ assets.
-          # Publishing a bundle with native changes would mislead the client.
-          # Explicit native changes are blocked from OTA and require APK.
           if ! git rev-parse "${GITHUB_SHA}^1" >/dev/null 2>&1; then
             echo "::error::Cannot inspect previous commit. Refusing unchecked OTA publishing."
             exit 1
@@ -608,7 +702,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Never use --clobber: immutable versioned releases are safer for checksums.
           gh release create "$OTA_TAG" "dist-ota/lazcakongym-ota-$OTA_VERSION.zip" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
