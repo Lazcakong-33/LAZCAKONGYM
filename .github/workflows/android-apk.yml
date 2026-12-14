@@ -49,7 +49,7 @@ on:
       overlay_source_sha:
         description: 'Commit SHA inmutable (40 hex) en LAZCAKONGYM-AISTUDIO-SYNC para el overlay visual de Opción A (PROHIBIDO usar main o ramas mutables)'
         required: false
-        default: '037fc4198f245174527851fb53c521b53b94ba6c'
+        default: '724033ef78b43fc2b0df8ef9907f9ac5bbdc7430'
         type: string
   push:
     branches: [ "main", "master", "dev", "ci/**", "migration/zero-cost", "release/7.0.0-ota" ]
