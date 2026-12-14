@@ -42,9 +42,14 @@ on:
         default: true
         type: boolean
       source_ref:
-        description: 'Commit SHA o rama origen en LAZCAKONGYM-AISTUDIO-SYNC (en Opción A debe ser exactamente f28355e265371ed3046fe802eaa699df9db29429)'
+        description: 'Commit SHA inmutable de base en LAZCAKONGYM-AISTUDIO-SYNC (en Opción A debe ser exactamente f28355e265371ed3046fe802eaa699df9db29429)'
         required: false
         default: 'f28355e265371ed3046fe802eaa699df9db29429'
+        type: string
+      overlay_source_sha:
+        description: 'Commit SHA inmutable (40 hex) en LAZCAKONGYM-AISTUDIO-SYNC para el overlay visual de Opción A (PROHIBIDO usar main o ramas mutables)'
+        required: false
+        default: ''
         type: string
   push:
     branches: [ "main", "master", "dev", "ci/**", "migration/zero-cost", "release/7.0.0-ota" ]
@@ -62,17 +67,22 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Enforce Exact v7.0.28 Ref Before Checkout (Option A Fail-Closed Guard)
+      - name: Enforce Exact v7.0.28 Base & Immutable 40-Hex Overlay SHA (Option A Fail-Closed Guard)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
         shell: bash
         env:
           SOURCE_REF_INPUT: ${{ inputs.source_ref || '' }}
+          OVERLAY_SHA_INPUT: ${{ inputs.overlay_source_sha || '' }}
           GENERATE_DEV_OTA: ${{ inputs.generate_dev_ota_bundle == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           EXPECTED="f28355e265371ed3046fe802eaa699df9db29429"
           if [ "$SOURCE_REF_INPUT" != "$EXPECTED" ]; then
             echo "::error::Opción A exige source_ref exacto=${EXPECTED} (recibido: ${SOURCE_REF_INPUT}). Nunca se usará main como alternativa."
+            exit 1
+          fi
+          if ! [[ "$OVERLAY_SHA_INPUT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Opción A exige overlay_source_sha inmutable de 40 caracteres hex (recibido: '${OVERLAY_SHA_INPUT}'). Prohibido usar main, ramas o etiquetas mutables."
             exit 1
           fi
           if [ "$GENERATE_DEV_OTA" = "true" ]; then
@@ -88,12 +98,12 @@ jobs:
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
 
-      - name: Checkout Isolated Visual Boot Overlay Source (Option A Only)
+      - name: Checkout Pinned Immutable Visual Boot Overlay Source (Option A Only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
         uses: actions/checkout@v4
         with:
           repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
-          ref: main
+          ref: ${{ inputs.overlay_source_sha }}
           path: .boot-overlay-tmp
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
@@ -101,6 +111,8 @@ jobs:
       - name: Apply & Strictly Audit Minimal Visual Boot Overlay on Exact v7.0.28 Base
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
         shell: bash
+        env:
+          OVERLAY_SHA_INPUT: ${{ inputs.overlay_source_sha || '' }}
         run: |
           set -euo pipefail
           EXPECTED="f28355e265371ed3046fe802eaa699df9db29429"
@@ -109,9 +121,15 @@ jobs:
             echo "::error::Checkout real (${ACTUAL}) NO coincide con v7.0.28 (${EXPECTED}). Abortando."
             exit 1
           fi
+          ACTUAL_OVERLAY=$(git -C .boot-overlay-tmp rev-parse HEAD)
+          if [ "$ACTUAL_OVERLAY" != "$OVERLAY_SHA_INPUT" ]; then
+            echo "::error::Checkout del overlay (${ACTUAL_OVERLAY}) NO coincide con overlay_source_sha fijado (${OVERLAY_SHA_INPUT}). Abortando."
+            exit 1
+          fi
           mv .boot-overlay-tmp "${RUNNER_TEMP}/boot-overlay-src"
           node "${RUNNER_TEMP}/boot-overlay-src/scripts/apply-v7028-boot-overlay.mjs" \
             --overlay-src "${RUNNER_TEMP}/boot-overlay-src" \
+            --expected-overlay-sha "${OVERLAY_SHA_INPUT}" \
             --target "${PWD}" \
             --audit-out "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt"
           rm -rf "${RUNNER_TEMP}/boot-overlay-src"
@@ -128,36 +146,65 @@ jobs:
       - name: TypeScript Lint Check
         run: npm run lint
 
-      - name: Run Verification Suites Present on Checked-Out Base
+      - name: Run Mandatory Critical Verification Suites (Zero Silent Skips)
         env:
           CI_ANDROID_ONLY: 'true'
           FIREBASE_PROJECT_ID: demo-lazcakongym-test
           GCLOUD_PROJECT: demo-lazcakongym-test
+          V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          if [ -f scripts/verify-android-web.sh ]; then
-            bash scripts/verify-android-web.sh
+          if [ ! -f scripts/verify-android-web.sh ]; then
+            echo "::error::Falta script crítico obligatorio scripts/verify-android-web.sh; prohibido omitir pruebas críticas."
+            exit 1
           fi
-          for suite in \
-            src/server/__tests__/adminAccessRepairSuite.ts \
-            src/server/__tests__/bootSplashAndResumeSuite.ts \
-            src/server/__tests__/pwaStartupSessionSuite.ts \
-            src/server/__tests__/nativeGoogleAuthSuite.ts \
-            src/server/__tests__/nativeAndroidRestRepairSuite.ts \
-            src/server/__tests__/nativeCapacitorStage7aSuite.ts \
-            src/server/__tests__/offlineProductionReadinessSuite.ts \
-            src/server/__tests__/otaUpdateSystemSuite.ts \
-            src/server/__tests__/ota7020KeyTransitionSuite.ts \
-            src/server/__tests__/definitiveOtaAutomationSuite.ts \
-            src/server/__tests__/coachChatRecoverySuite.ts \
-            src/server/__tests__/coachRecommendationsAndDeloadSuite.ts \
-            src/server/__tests__/coachAudioPlaybackRepairSuite.ts \
-            src/server/__tests__/reportSystemAndOta7021Suite.ts; do
-            if [ -f "$suite" ]; then
-              echo ">>> Running $suite"
-              npx tsx "$suite"
+          echo ">>> Running mandatory scripts/verify-android-web.sh"
+          bash scripts/verify-android-web.sh
+
+          MANDATORY_CRITICAL_SUITES=(
+            "src/server/__tests__/adminAccessRepairSuite.ts"
+            "src/server/__tests__/pwaStartupSessionSuite.ts"
+            "src/server/__tests__/nativeGoogleAuthSuite.ts"
+            "src/server/__tests__/nativeAndroidRestRepairSuite.ts"
+            "src/server/__tests__/nativeCapacitorStage7aSuite.ts"
+            "src/server/__tests__/offlineProductionReadinessSuite.ts"
+            "src/server/__tests__/otaUpdateSystemSuite.ts"
+            "src/server/__tests__/ota7020KeyTransitionSuite.ts"
+            "src/server/__tests__/definitiveOtaAutomationSuite.ts"
+            "src/server/__tests__/coachChatRecoverySuite.ts"
+            "src/server/__tests__/coachRecommendationsAndDeloadSuite.ts"
+            "src/server/__tests__/coachAudioPlaybackRepairSuite.ts"
+            "src/server/__tests__/reportSystemAndOta7021Suite.ts"
+            "src/server/__tests__/workoutPersistenceSuite.ts"
+          )
+
+          for suite in "${MANDATORY_CRITICAL_SUITES[@]}"; do
+            if [ ! -f "$suite" ]; then
+              echo "::error::Suite crítica obligatoria ausente: ${suite}. Prohibido omitir silenciosamente suites críticas."
+              exit 1
             fi
+            echo ">>> Running mandatory critical suite: ${suite}"
+            npx tsx "$suite"
           done
+
+          if [ "$V7028_CLEAN_MODE" != "true" ]; then
+            if [ ! -f src/server/__tests__/bootSplashAndResumeSuite.ts ]; then
+              echo "::error::Suite crítica ausente en modo estándar: src/server/__tests__/bootSplashAndResumeSuite.ts"
+              exit 1
+            fi
+            echo ">>> Running post-7.0.28 boot suite: src/server/__tests__/bootSplashAndResumeSuite.ts"
+            npx tsx src/server/__tests__/bootSplashAndResumeSuite.ts
+          else
+            echo ">>> Running mandatory Option A clean-boot & Firebase preservation invariants"
+            test -f public/assets/gorilla_giant_boot.webp
+            test -f src/components/SplashScreen.tsx
+            test -f firebase-applet-config.json
+            test -f firestore.rules
+            grep -Fq "#090909" src/components/SplashScreen.tsx
+            grep -Fq "/assets/gorilla_giant_boot.webp" src/components/SplashScreen.tsx
+            ! grep -Eq "setTimeout|setInterval|fetch\(|animate-spin|animate-pulse|animate-bounce" src/components/SplashScreen.tsx
+            echo "✅ Option A clean-boot & Firebase preservation invariants passed (0 suites silently skipped)."
+          fi
 
       - name: Build Web Assets (Vite) & Verify Offline Gorilla Boot Integrity
         env:
@@ -192,6 +239,7 @@ jobs:
           BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
           V7028_CLEAN_MODE: ${{ inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
           SOURCE_REF_INPUT: ${{ inputs.source_ref || '' }}
+          OVERLAY_SHA_INPUT: ${{ inputs.overlay_source_sha || '' }}
           VERSION_CODE_INPUT: ${{ inputs.version_code || '' }}
           VERSION_NAME_INPUT: ${{ inputs.version_name || '' }}
           WEB_VERSION_INPUT: ${{ inputs.web_version || '' }}
@@ -208,6 +256,10 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ "$V7028_CLEAN_MODE" = "true" ] && [ "$SOURCE_REF_INPUT" != "f28355e265371ed3046fe802eaa699df9db29429" ]; then
               echo "::error::Opción A exige source_ref exacto f28355e265371ed3046fe802eaa699df9db29429. Abortando."
+              exit 1
+            fi
+            if [ "$V7028_CLEAN_MODE" = "true" ] && ! [[ "$OVERLAY_SHA_INPUT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Opción A exige overlay_source_sha inmutable de 40 caracteres hex (recibido: '${OVERLAY_SHA_INPUT}'). Prohibido usar main o ramas mutables."
               exit 1
             fi
             if [ -n "${VERSION_CODE_INPUT}" ]; then
@@ -273,12 +325,12 @@ jobs:
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
 
-      - name: Checkout Isolated Visual Boot Overlay Source (Option A Only)
+      - name: Checkout Pinned Immutable Visual Boot Overlay Source (Option A Only)
         if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
         uses: actions/checkout@v4
         with:
           repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
-          ref: main
+          ref: ${{ inputs.overlay_source_sha }}
           path: .boot-overlay-tmp
           token: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && (secrets.AISTUDIO_ARTIFACT_READ_PAT || secrets.AISTUDIO_SOURCE_PAT) || github.token }}
           persist-credentials: false
@@ -290,6 +342,7 @@ jobs:
         env:
           V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
           SOURCE_REF_INPUT: ${{ inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429' }}
+          OVERLAY_SHA_INPUT: ${{ inputs.overlay_source_sha || '' }}
         run: |
           set -euo pipefail
           SOURCE_SHA=$(git rev-parse HEAD)
@@ -302,12 +355,21 @@ jobs:
               echo "::error::Checkout real (${SOURCE_SHA}) NO coincide con v7.0.28 (${EXPECTED}). Abortando."
               exit 1
             fi
+            ACTUAL_OVERLAY=$(git -C .boot-overlay-tmp rev-parse HEAD)
+            if [ "$ACTUAL_OVERLAY" != "$OVERLAY_SHA_INPUT" ]; then
+              echo "::error::Checkout del overlay (${ACTUAL_OVERLAY}) NO coincide con overlay_source_sha fijado (${OVERLAY_SHA_INPUT}). Abortando."
+              exit 1
+            fi
+            echo "overlay_sha=${ACTUAL_OVERLAY}" >> "$GITHUB_OUTPUT"
             mv .boot-overlay-tmp "${RUNNER_TEMP}/boot-overlay-src"
             node "${RUNNER_TEMP}/boot-overlay-src/scripts/apply-v7028-boot-overlay.mjs" \
               --overlay-src "${RUNNER_TEMP}/boot-overlay-src" \
+              --expected-overlay-sha "${OVERLAY_SHA_INPUT}" \
               --target "${PWD}" \
               --audit-out "${RUNNER_TEMP}/V7028_DIFF_AUDIT.txt"
             rm -rf "${RUNNER_TEMP}/boot-overlay-src"
+          else
+            echo "overlay_sha=none" >> "$GITHUB_OUTPUT"
           fi
 
           grep -Fq 'applicationId "com.lazcakong.gym"' android/app/build.gradle
@@ -495,6 +557,7 @@ jobs:
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.source_meta.outputs.source_sha }}
+          OVERLAY_SHA: ${{ steps.source_meta.outputs.overlay_sha }}
           V7028_CLEAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
@@ -555,6 +618,7 @@ jobs:
             echo "LAZCAKONGYM — Native Android APK Verification Report"
             echo "File: ${APK_OUT_NAME}"
             echo "Base Commit: ${SOURCE_SHA}"
+            echo "Immutable Overlay Commit: ${OVERLAY_SHA}"
             echo "Option A Clean v7.0.28 Boot Mode: ${V7028_CLEAN_MODE}"
             echo "Expected Original Certificate SHA-256: ce167ff39391c38f2e80172f8a2fa8daa7be0b437f1c738929920ba2f0b79a58"
             echo "Embedded Web Version: ${{ inputs.web_version || '7.0.28' }}"

@@ -51,7 +51,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Fetch Private AI Studio Source Repo (Read-Only)
         id: fetch_source
@@ -69,6 +68,7 @@ jobs:
           git remote add aistudio "https://x-access-token:${AISTUDIO_SOURCE_PAT}@github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
           git fetch aistudio "$SOURCE_BRANCH" --depth=50
           SOURCE_SHA=$(git rev-parse "aistudio/${SOURCE_BRANCH}")
+          echo "source_branch=${SOURCE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "source_short=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
           echo "Último commit en LAZCAKONGYM-AISTUDIO-SYNC (${SOURCE_BRANCH}): ${SOURCE_SHA}"
@@ -103,9 +103,31 @@ jobs:
           MARKER_COMMIT=$(git show "origin/${BASE_BRANCH}:docs/aistudio-bridge-state.json" 2>/dev/null \
             | node -e 'try{const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.lastIntegratedWebCommit||d.sourceCommit||"")}catch{console.log("")}')
 
-          if { [ "${ALREADY_RELEASED:-0}" -gt 0 ] || [ "$MARKER_COMMIT" = "$SOURCE_SHA" ]; } && [ "$EVENT_NAME" = "schedule" ]; then
+          LATEST_PUBLISHED_SHA=""
+          LATEST_STAGING_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 25 --json tagName \
+            --jq '[.[] | select(.tagName | test("^ota-staging-v7\\.0\\.[0-9]+$")) | .tagName] | sort_by(split(".")[-1] | tonumber) | last // ""')
+          if [ -n "${LATEST_STAGING_TAG:-}" ]; then
+            LATEST_BODY=$(gh release view "$LATEST_STAGING_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' 2>/dev/null || true)
+            LATEST_PUBLISHED_SHA=$(echo "$LATEST_BODY" | sed -n 's/.*LAZCAKONG_SOURCE_COMMIT:\([0-9a-f]\{40\}\).*/\1/p' | head -n 1 || true)
+          fi
+
+          NO_WEB_DELTA="false"
+          if [ "$EVENT_NAME" = "push" ] && [ -n "${LATEST_PUBLISHED_SHA:-}" ] && git cat-file -e "${LATEST_PUBLISHED_SHA}^{commit}" 2>/dev/null; then
+            CHANGED_SINCE_LAST=$(git diff --name-only "${LATEST_PUBLISHED_SHA}" "${SOURCE_SHA}" || true)
+            if [ -n "${CHANGED_SINCE_LAST:-}" ]; then
+              HAS_WEB_DELTA=$(printf '%s\n' "$CHANGED_SINCE_LAST" | grep -E '^(src/|public/|index\.html$|vite\.config\.ts$)' | grep -Ev '^(src/server/|src/.*/__tests__/|.*\.(test|spec)\.(ts|tsx|mjs)$)' || true)
+              if [ -z "${HAS_WEB_DELTA:-}" ]; then
+                NO_WEB_DELTA="true"
+              fi
+            fi
+          fi
+
+          if { [ "${ALREADY_RELEASED:-0}" -gt 0 ] || [ "$MARKER_COMMIT" = "$SOURCE_SHA" ]; } && { [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "push" ]; }; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "El commit ${SOURCE_SHA:0:7} ya fue validado y publicado en staging. Evitando ejecución duplicada."
+          elif [ "$NO_WEB_DELTA" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Sin cambios web desde la última OTA staging publicada (${LATEST_STAGING_TAG} / ${LATEST_PUBLISHED_SHA:0:7}); omitiendo publicación OTA no autorizada en push a main."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
