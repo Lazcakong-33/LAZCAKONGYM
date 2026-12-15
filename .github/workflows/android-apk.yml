@@ -49,7 +49,7 @@ on:
       overlay_source_sha:
         description: 'Commit SHA inmutable (40 hex) en LAZCAKONGYM-AISTUDIO-SYNC para el overlay visual de Opción A (PROHIBIDO usar main o ramas mutables)'
         required: false
-        default: '724033ef78b43fc2b0df8ef9907f9ac5bbdc7430'
+        default: '936cea399098c6d2a3ddb6ed25cd5e4c91205509'
         type: string
   push:
     branches: [ "main", "master", "dev", "ci/**", "migration/zero-cost", "release/7.0.0-ota" ]
@@ -91,7 +91,7 @@ jobs:
           fi
 
       - name: Checkout Exact Base Repository / Commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
           ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.v7028_clean_boot_mode == true && 'f28355e265371ed3046fe802eaa699df9db29429' || inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429') || '' }}
@@ -100,7 +100,7 @@ jobs:
 
       - name: Checkout Pinned Immutable Visual Boot Overlay Source (Option A Only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
           ref: ${{ inputs.overlay_source_sha }}
@@ -135,7 +135,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/boot-overlay-src"
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -318,7 +318,7 @@ jobs:
 
       - name: Checkout Exact Base Repository / Commit
         if: steps.apk_gate.outputs.apk_enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC' || github.repository }}
           ref: ${{ github.repository == 'Lazcakong-33/LAZCAKONGYM' && github.event_name == 'workflow_dispatch' && inputs.use_aistudio_sync_source == true && (inputs.v7028_clean_boot_mode == true && 'f28355e265371ed3046fe802eaa699df9db29429' || inputs.source_ref || 'f28355e265371ed3046fe802eaa699df9db29429') || '' }}
@@ -327,7 +327,7 @@ jobs:
 
       - name: Checkout Pinned Immutable Visual Boot Overlay Source (Option A Only)
         if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.v7028_clean_boot_mode == true }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
           ref: ${{ inputs.overlay_source_sha }}
@@ -385,7 +385,7 @@ jobs:
 
       - name: Setup Node.js 22
         if: steps.apk_gate.outputs.apk_enabled == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -422,7 +422,7 @@ jobs:
 
       - name: Setup Java JDK 21
         if: steps.apk_gate.outputs.apk_enabled == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -470,7 +470,7 @@ jobs:
 
       - name: Cache Gradle dependencies between builds
         if: steps.apk_gate.outputs.apk_enabled == 'true'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Ensure Gradle Wrapper Executable
         if: steps.apk_gate.outputs.apk_enabled == 'true'
@@ -637,7 +637,7 @@ jobs:
 
       - name: Upload APK as Short-Lived Test Artifact (No Release, No OTA, Auto-Expires in 2 Days)
         if: steps.apk_gate.outputs.apk_enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazcakong-gym-apk-${{ github.ref == 'refs/heads/release/7.0.0-ota' && 'release' || github.event_name == 'workflow_dispatch' && inputs.build_type || 'debug' }}
           path: artifacts-apk/
@@ -649,7 +649,7 @@ jobs:
 
       - name: Upload Development OTA Artifact
         if: ${{ steps.apk_gate.outputs.apk_enabled == 'true' && inputs.v7028_clean_boot_mode != true && ((github.event_name == 'workflow_dispatch' && inputs.generate_dev_ota_bundle == true) || (github.event_name == 'push' && github.ref == 'refs/heads/ci/android-apk-ota')) }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazcakong-gym-ota-development
           path: dist-ota/
@@ -680,12 +680,12 @@ jobs:
 
     steps:
       - name: Checkout current source (no production checkout)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
