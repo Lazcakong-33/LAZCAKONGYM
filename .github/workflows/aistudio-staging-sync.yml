@@ -56,17 +56,34 @@ jobs:
         id: fetch_source
         shell: bash
         env:
-          AISTUDIO_SOURCE_PAT: ${{ secrets.AISTUDIO_SOURCE_PAT || secrets.AISTUDIO_ARTIFACT_READ_PAT }}
+          AISTUDIO_ARTIFACT_READ_PAT: ${{ secrets.AISTUDIO_ARTIFACT_READ_PAT }}
+          AISTUDIO_SOURCE_PAT: ${{ secrets.AISTUDIO_SOURCE_PAT }}
           SOURCE_BRANCH: ${{ inputs.source_branch || github.event.client_payload.source_branch || 'main' }}
         run: |
           set -euo pipefail
-          if [ -z "${AISTUDIO_SOURCE_PAT:-}" ]; then
-            echo "::error::Falta el secreto AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC). Agrégalo en Settings -> Secrets -> Actions."
+          if [ -z "${AISTUDIO_ARTIFACT_READ_PAT:-}" ] && [ -z "${AISTUDIO_SOURCE_PAT:-}" ]; then
+            echo "::error::Falta el secreto AISTUDIO_ARTIFACT_READ_PAT o AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC). Agrégalo en Settings -> Secrets -> Actions."
             exit 1
           fi
-          git remote remove aistudio 2>/dev/null || true
-          git remote add aistudio "https://x-access-token:${AISTUDIO_SOURCE_PAT}@github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
-          git fetch aistudio "$SOURCE_BRANCH" --depth=50
+          FETCH_OK="false"
+          for TOKEN_NAME in AISTUDIO_ARTIFACT_READ_PAT AISTUDIO_SOURCE_PAT; do
+            TOKEN_VALUE="${!TOKEN_NAME:-}"
+            if [ -z "${TOKEN_VALUE}" ]; then
+              continue
+            fi
+            git remote remove aistudio 2>/dev/null || true
+            git remote add aistudio "https://x-access-token:${TOKEN_VALUE}@github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
+            if git fetch aistudio "$SOURCE_BRANCH" --depth=50; then
+              FETCH_OK="true"
+              echo "Fetch de LAZCAKONGYM-AISTUDIO-SYNC completado usando ${TOKEN_NAME}."
+              break
+            fi
+            echo "::warning::Falló el fetch con ${TOKEN_NAME}; probando secreto alternativo si existe."
+          done
+          if [ "${FETCH_OK}" != "true" ]; then
+            echo "::error::No se pudo autenticar contra Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC con AISTUDIO_ARTIFACT_READ_PAT ni AISTUDIO_SOURCE_PAT."
+            exit 1
+          fi
           SOURCE_SHA=$(git rev-parse "aistudio/${SOURCE_BRANCH}")
           echo "source_branch=${SOURCE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
