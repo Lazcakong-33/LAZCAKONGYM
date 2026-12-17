@@ -35,6 +35,7 @@ jobs:
           SOURCE_REPO: Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC
           PUBLIC_TOKEN: ${{ github.token }}
           PUBLISH_ENABLED: ${{ vars.LAZCAKONG_STAGING_PUBLISH_ENABLED }}
+          DISPATCH_RUN_ID: ${{ github.event.client_payload.run_id || '' }}
         run: |
           set -euo pipefail
           echo 'ready=false' >> "$GITHUB_OUTPUT"
@@ -49,10 +50,11 @@ jobs:
           GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp > /tmp/public-releases.json
           GH_TOKEN="$PUBLIC_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > /tmp/public-tags.txt
           GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/commits/main" --jq .sha > /tmp/source-head
-          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/private-staging-ota.yml/runs?branch=main&per_page=15" > /tmp/source-runs.json
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/private-staging-ota.yml/runs?branch=main&per_page=15" > /tmp/source-runs-private.json || echo '{"workflow_runs":[]}' > /tmp/source-runs-private.json
+          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/workflows/aistudio-push-ota-bridge.yml/runs?branch=main&per_page=15" > /tmp/source-runs-bridge.json || echo '{"workflow_runs":[]}' > /tmp/source-runs-bridge.json
 
           python3 - <<'PY'
-          import json, re
+          import json, os, re
           from pathlib import Path
 
           releases = [r for page in json.loads(Path('/tmp/public-releases.json').read_text()) for r in page]
@@ -83,38 +85,74 @@ jobs:
               print('No new commit on AI Studio sync main since last published staging release.')
               raise SystemExit(0)
 
-          runs = json.loads(Path('/tmp/source-runs.json').read_text()).get('workflow_runs', [])
-          candidates = [
-              r for r in runs
-              if r.get('head_sha') == head
-              and r.get('head_branch') == 'main'
-              and r.get('event') in {'push', 'workflow_dispatch'}
-          ]
-          if not candidates:
-              print(f'AI Studio commit {head[:12]} has no private-staging-ota.yml run yet.')
-              raise SystemExit(0)
-          run = max(candidates, key=lambda r: (r['run_number'], r.get('run_attempt', 1)))
-          if run.get('status') != 'completed' or run.get('conclusion') != 'success':
-              print(f'Candidate run {run.get("id")} is {run.get("status")}/{run.get("conclusion")}; waiting for green validation.')
+          private_runs = json.loads(Path('/tmp/source-runs-private.json').read_text()).get('workflow_runs', [])
+          bridge_runs = json.loads(Path('/tmp/source-runs-bridge.json').read_text()).get('workflow_runs', [])
+          dispatch_run_id = str(os.environ.get('DISPATCH_RUN_ID') or '').strip()
+
+          def is_eligible(r, is_bridge):
+              if r.get('head_sha') != head or r.get('head_branch') != 'main':
+                  return False
+              if r.get('event') not in {'push', 'workflow_dispatch'}:
+                  return False
+              if r.get('status') == 'completed' and r.get('conclusion') == 'success':
+                  return True
+              # When aistudio-push-ota-bridge.yml uploads its verified artifact and dispatches this workflow
+              # on its very next step, the bridge run is still in_progress for ~5s while the artifact already exists.
+              if is_bridge and dispatch_run_id and str(r.get('id')) == dispatch_run_id and r.get('status') == 'in_progress':
+                  return True
+              return False
+
+          eligible = []
+          for r in private_runs:
+              if is_eligible(r, False):
+                  eligible.append((str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'private-staging-ota.yml'))
+          for r in bridge_runs:
+              if is_eligible(r, True):
+                  eligible.append((str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'aistudio-push-ota-bridge.yml'))
+
+          if not eligible:
+              print(f'AI Studio commit {head[:12]} has no verified candidate workflow run ready yet.')
               raise SystemExit(0)
 
-          Path('/tmp/bridge-run-id').write_text(str(run['id']))
+          eligible.sort(reverse=True)
+          Path('/tmp/bridge-candidate-runs').write_text('\n'.join(f'{rid} {wf}' for _, rid, wf in eligible) + '\n')
           Path('/tmp/bridge-head').write_text(head)
           if baseline:
               Path('/tmp/bridge-baseline').write_text(baseline)
           PY
 
-          if [ ! -f /tmp/bridge-run-id ]; then exit 0; fi
+          if [ ! -f /tmp/bridge-candidate-runs ]; then exit 0; fi
 
           head=$(cat /tmp/bridge-head)
-          run_id=$(cat /tmp/bridge-run-id)
           if [ -f /tmp/bridge-baseline ]; then
             baseline=$(cat /tmp/bridge-baseline)
             GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/compare/$baseline...$head?per_page=100" > /tmp/source-diff.json || echo '{}' > /tmp/source-diff.json
           else
             echo '{}' > /tmp/source-diff.json
           fi
-          GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" > /tmp/source-artifacts.json
+
+          SELECTED_RUN=""
+          while read -r run_id wf_name; do
+            [ -z "${run_id:-}" ] && continue
+            GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" > /tmp/source-artifacts.json || continue
+            if python3 - "$head" <<'PY'
+          import json, re, sys
+          head = sys.argv[1]
+          arts = json.loads(open('/tmp/source-artifacts.json').read()).get('artifacts', [])
+          ok = [a for a in arts if not a.get('expired') and re.fullmatch(r'private-staging-ota-(7\.0\.\d+)-' + head, a.get('name', ''))]
+          raise SystemExit(0 if len(ok) == 1 else 1)
+          PY
+            then
+              SELECTED_RUN="$run_id"
+              echo "Artefacto candidato verificado encontrado en ${wf_name} (run ${run_id})."
+              break
+            fi
+          done < /tmp/bridge-candidate-runs
+
+          if [ -z "${SELECTED_RUN:-}" ]; then
+            echo "Ninguna ejecución verificada del commit ${head:0:12} tiene aún el artefacto private-staging-ota listo."
+            exit 0
+          fi
 
           python3 - <<'PY'
           import json, re
@@ -271,7 +309,7 @@ jobs:
           m['buildId'] = version + '-ota-' + digest[:8]
           m['sourceCommit'] = source
           m['sourceRepository'] = 'Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC'
-          base_notes = f'LAZCAKONG GYM {version} — Reparación y optimización del sistema de informes (PDF, Excel, JSON y compartir seguro en Android). Commit {source[:7]}.'
+          base_notes = f'LAZCAKONG GYM {version} — Actualización web OTA verificada desde AI Studio (sincronización automática, mejoras de interfaz y estabilidad). Commit {source[:7]}.'
           m['releaseNotes'] = f'{base_notes} {scope_note}'.strip() if scope_note else base_notes
           Path('verified/manifest.staging.json').write_text(json.dumps(m, ensure_ascii=False, indent=2) + '\n')
           PY
