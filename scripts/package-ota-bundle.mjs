@@ -387,6 +387,11 @@ function parseCliArgs(argv) {
 
 function resolveFallbackVersion() {
   try {
+    const packageMeta = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+    const packageVersion = String(packageMeta?.version || '').replace(/^v/i, '').trim();
+    if (/^\d+\.\d+\.\d+$/.test(packageVersion)) return packageVersion;
+  } catch {}
+  try {
     const updateAppSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/utils/updateApp.ts'), 'utf8');
     const match = updateAppSrc.match(
       /export const (?:DEFAULT_APP_VERSION|APP_VERSION)\s*=\s*['"]v?([^'"]+)['"]/
