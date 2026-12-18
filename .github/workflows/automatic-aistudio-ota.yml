@@ -189,14 +189,9 @@ jobs:
               buckets = {k: [] for k in ('web', 'native', 'server', 'firebase', 'deps', 'non-runtime')}
               for p in paths:
                   buckets[scope(p)].append(p)
-              # GitHub Compare API truncates the file list at 300 entries. If the
-              # response hits that cap, do not mistake a truncated Android/iOS-only
-              # prefix for the complete diff: web files may be beyond the first 300.
-              if len(files) < 300 and not buckets['web']:
+              if not buckets['web']:
                   print('::notice::No web asset changes detected since last published staging OTA; skipping duplicate web release.')
                   raise SystemExit(0)
-              if len(files) >= 300:
-                  print('::warning::GitHub Compare API reached its 300-file limit; preserving candidate because the diff may be truncated.')
               if buckets['native']:
                   scope_notes.append('Cambios nativos separados (requieren APK nueva si se activan).')
               if buckets['server'] or buckets['firebase']:
