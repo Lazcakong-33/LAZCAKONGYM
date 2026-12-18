@@ -65,15 +65,25 @@ jobs:
             echo "::error::Falta el secreto AISTUDIO_ARTIFACT_READ_PAT o AISTUDIO_SOURCE_PAT (token read-only para Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC). Agrégalo en Settings -> Secrets -> Actions."
             exit 1
           fi
+          ORIG_EXTRAHEADER=$(git config --local --get http.https://github.com/.extraheader || true)
+          git config --local --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+          restore_origin_auth() {
+            if [ -n "${ORIG_EXTRAHEADER:-}" ]; then
+              git config --local http.https://github.com/.extraheader "${ORIG_EXTRAHEADER}"
+            fi
+          }
+          trap restore_origin_auth EXIT
+
           FETCH_OK="false"
           for TOKEN_NAME in AISTUDIO_ARTIFACT_READ_PAT AISTUDIO_SOURCE_PAT; do
             TOKEN_VALUE="${!TOKEN_NAME:-}"
             if [ -z "${TOKEN_VALUE}" ]; then
               continue
             fi
+            BASIC_AUTH=$(printf 'x-access-token:%s' "${TOKEN_VALUE}" | base64 | tr -d '\n')
             git remote remove aistudio 2>/dev/null || true
-            git remote add aistudio "https://x-access-token:${TOKEN_VALUE}@github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
-            if git fetch aistudio "$SOURCE_BRANCH" --depth=50; then
+            git remote add aistudio "https://github.com/Lazcakong-33/LAZCAKONGYM-AISTUDIO-SYNC.git"
+            if git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${BASIC_AUTH}" fetch aistudio "$SOURCE_BRANCH" --depth=50; then
               FETCH_OK="true"
               echo "Fetch de LAZCAKONGYM-AISTUDIO-SYNC completado usando ${TOKEN_NAME}."
               break
@@ -303,8 +313,8 @@ jobs:
           SOURCE_BRANCH: ${{ steps.fetch_source.outputs.source_branch }}
         run: |
           set -euo pipefail
-          npm run lint
           git checkout "aistudio/${SOURCE_BRANCH}" -- server.ts capacitor.config.ts docs/aistudio-bridge-state.json src/server .github/workflows scripts android/app/src/main/java android/app/src/main/AndroidManifest.xml 2>/dev/null || true
+          npm run lint
           for suite in \
             src/server/__tests__/otaUpdateSystemSuite.ts \
             src/server/__tests__/adminOneClickOtaSuite.ts \

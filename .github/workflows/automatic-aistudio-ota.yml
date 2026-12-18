@@ -69,7 +69,7 @@ jobs:
           for rel in published_staging:
               marker = re.search(r'<!-- LAZCAKONG_SOURCE_COMMIT:([0-9a-f]{40}) -->', rel.get('body') or '')
               if marker and marker.group(1) == head:
-                  print(f'Source commit {head[:12]} already published in {rel["tag_name"]}; skipping duplicate.')
+                  print(f'::notice::Source commit {head[:12]} already published in {rel["tag_name"]}; skipping duplicate.')
                   raise SystemExit(0)
 
           baseline = None
@@ -82,40 +82,40 @@ jobs:
                   baseline = '705261fac502dad54e789a215a0c604a6c2840dd'
 
           if baseline and head == baseline:
-              print('No new commit on AI Studio sync main since last published staging release.')
+              print('::notice::No new commit on AI Studio sync main since last published staging release.')
               raise SystemExit(0)
 
           private_runs = json.loads(Path('/tmp/source-runs-private.json').read_text()).get('workflow_runs', [])
           bridge_runs = json.loads(Path('/tmp/source-runs-bridge.json').read_text()).get('workflow_runs', [])
           dispatch_run_id = str(os.environ.get('DISPATCH_RUN_ID') or '').strip()
 
-          def is_eligible(r, is_bridge):
+          def is_eligible(r):
               if r.get('head_sha') != head or r.get('head_branch') != 'main':
                   return False
               if r.get('event') not in {'push', 'workflow_dispatch'}:
                   return False
               if r.get('status') == 'completed' and r.get('conclusion') == 'success':
                   return True
-              # When aistudio-push-ota-bridge.yml uploads its verified artifact and dispatches this workflow
-              # on its very next step, the bridge run is still in_progress for ~5s while the artifact already exists.
-              if is_bridge and dispatch_run_id and str(r.get('id')) == dispatch_run_id and r.get('status') == 'in_progress':
+              # When either private-staging-ota.yml or aistudio-push-ota-bridge.yml uploads its verified artifact
+              # and triggers repository_dispatch on the next step, the run is still in_progress for a few seconds.
+              if r.get('status') == 'in_progress' and (not dispatch_run_id or str(r.get('id')) == dispatch_run_id):
                   return True
               return False
 
           eligible = []
           for r in private_runs:
-              if is_eligible(r, False):
-                  eligible.append((str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'private-staging-ota.yml'))
+              if is_eligible(r):
+                  eligible.append((1 if str(r.get('id')) == dispatch_run_id else 0, str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'private-staging-ota.yml'))
           for r in bridge_runs:
-              if is_eligible(r, True):
-                  eligible.append((str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'aistudio-push-ota-bridge.yml'))
+              if is_eligible(r):
+                  eligible.append((1 if str(r.get('id')) == dispatch_run_id else 0, str(r.get('updated_at') or r.get('created_at') or ''), int(r['id']), 'aistudio-push-ota-bridge.yml'))
 
           if not eligible:
-              print(f'AI Studio commit {head[:12]} has no verified candidate workflow run ready yet.')
+              print(f'::notice::AI Studio commit {head[:12]} has no verified candidate workflow run ready yet (private={len(private_runs)}, bridge={len(bridge_runs)}).')
               raise SystemExit(0)
 
           eligible.sort(reverse=True)
-          Path('/tmp/bridge-candidate-runs').write_text('\n'.join(f'{rid} {wf}' for _, rid, wf in eligible) + '\n')
+          Path('/tmp/bridge-candidate-runs').write_text('\n'.join(f'{rid} {wf}' for _, _, rid, wf in eligible) + '\n')
           Path('/tmp/bridge-head').write_text(head)
           if baseline:
               Path('/tmp/bridge-baseline').write_text(baseline)
@@ -132,25 +132,31 @@ jobs:
           fi
 
           SELECTED_RUN=""
-          while read -r run_id wf_name; do
-            [ -z "${run_id:-}" ] && continue
-            GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" > /tmp/source-artifacts.json || continue
-            if python3 - "$head" <<'PY'
+          for attempt in 1 2 3; do
+            while read -r run_id wf_name; do
+              [ -z "${run_id:-}" ] && continue
+              GH_TOKEN="$SOURCE_READER" gh api "repos/$SOURCE_REPO/actions/runs/$run_id/artifacts?per_page=100" < /dev/null > /tmp/source-artifacts.json || continue
+              if python3 - "$head" <<'PY'
           import json, re, sys
           head = sys.argv[1]
           arts = json.loads(open('/tmp/source-artifacts.json').read()).get('artifacts', [])
           ok = [a for a in arts if not a.get('expired') and re.fullmatch(r'private-staging-ota-(7\.0\.\d+)-' + head, a.get('name', ''))]
           raise SystemExit(0 if len(ok) == 1 else 1)
           PY
-            then
-              SELECTED_RUN="$run_id"
-              echo "Artefacto candidato verificado encontrado en ${wf_name} (run ${run_id})."
-              break
+              then
+                SELECTED_RUN="$run_id"
+                echo "Artefacto candidato verificado encontrado en ${wf_name} (run ${run_id}, intento ${attempt})."
+                break
+              fi
+            done < /tmp/bridge-candidate-runs
+            [ -n "${SELECTED_RUN:-}" ] && break
+            if [ "$attempt" -lt 3 ]; then
+              sleep 4
             fi
-          done < /tmp/bridge-candidate-runs
+          done
 
           if [ -z "${SELECTED_RUN:-}" ]; then
-            echo "Ninguna ejecución verificada del commit ${head:0:12} tiene aún el artefacto private-staging-ota listo."
+            echo "::notice::Ninguna ejecución verificada del commit ${head:0:12} tiene aún el artefacto private-staging-ota listo."
             exit 0
           fi
 
@@ -184,7 +190,7 @@ jobs:
               for p in paths:
                   buckets[scope(p)].append(p)
               if not buckets['web']:
-                  print('No web asset changes detected since last published staging OTA; skipping duplicate web release.')
+                  print('::notice::No web asset changes detected since last published staging OTA; skipping duplicate web release.')
                   raise SystemExit(0)
               if buckets['native']:
                   scope_notes.append('Cambios nativos separados (requieren APK nueva si se activan).')
