@@ -393,7 +393,7 @@ function resolveFallbackVersion() {
     );
     if (match?.[1]) return match[1];
   } catch {}
-  return '7.0.19';
+  return '7.0.54';
 }
 
 function main() {
